@@ -1,0 +1,143 @@
+{
+  "version": "1.0",
+  "description": "Project Zomboid MOD 分层排序与冲突检测规则模板 (兼容 Build 41 / 42)",
+
+  "layers": [
+    {
+      "id": "framework",
+      "priority": 10,
+      "name": "框架与前置库",
+      "keywords": [
+        "lib", "api", "framework", "core", "modoptions", "tsarslib",
+        "damnlib", "itemtweaker", "easyconfig", "chuckleberry",
+        "errorMagnifier", "前置", "框架", "核心库"
+      ],
+      "file_patterns": [
+        "media/lua/shared/lib/",
+        "media/lua/shared/api/"
+      ]
+    },
+    {
+      "id": "compatibility_tools",
+      "priority": 20,
+      "name": "版本适配与底层工具",
+      "keywords": [
+        "sorter", "load order", "fix", "hotfix", "b41", "b42",
+        "debug", "profiler", "排序", "修复", "适配"
+      ],
+      "file_patterns": []
+    },
+    {
+      "id": "mechanics",
+      "priority": 30,
+      "name": "底层机制与数值修改",
+      "keywords": [
+        "loot", "spawn", "sandbox", "trait", "profession", "skill",
+        "xp", "zombie", "ai", "stealth", "combat", "ui", "hud", "qol",
+        "tweak", "rebalance", "overhaul", "mechanic", "realism",
+        "机制", "职业", "特性", "战利品", "僵尸", "优化", "界面"
+      ],
+      "file_patterns": [
+        "media/lua/server/items/proceduraldistributions.lua",
+        "media/lua/server/items/distributions.lua"
+      ]
+    },
+    {
+      "id": "content",
+      "priority": 40,
+      "name": "内容扩展（物品/枪械/载具/配方）",
+      "keywords": [
+        "gun", "weapon", "firearm", "ammo", "armor", "cloth", "bag",
+        "vehicle", "car", "truck", "trailer", "boat", "item", "food",
+        "craft", "recipe", "building", "furniture", "hair", "pack",
+        "枪", "武器", "护甲", "服装", "载具", "汽车", "物品", "食物", "配方"
+      ],
+      "file_patterns": [
+        "media/scripts/",
+        "media/models_x/",
+        "media/textures/vehicles/"
+      ]
+    },
+    {
+      "id": "maps",
+      "priority": 50,
+      "name": "地图 MOD",
+      "keywords": [
+        "map", "town", "city", "county", "island", "bunker", "base",
+        "fort", "ravencreek", "bedford", "eerie", "over the river",
+        "地图", "小镇", "基地", "岛"
+      ],
+      "file_patterns": [
+        "media/maps/"
+      ]
+    },
+    {
+      "id": "patches_and_translations",
+      "priority": 60,
+      "name": "汉化补丁 / 兼容补丁 / 最终覆盖层",
+      "keywords": [
+        "cn", "zh", "chs", "cht", "schinese", "tchinese", "chinese",
+        "translation", "translate", "loc", "patch", "compat",
+        "compatibility", "override", "bridge", "integration",
+        "汉化", "中文", "翻译", "补丁", "兼容", "覆盖", "整合"
+      ],
+      "file_patterns": [
+        "media/lua/shared/translate/cn/",
+        "media/lua/shared/translate/ch/"
+      ]
+    }
+  ],
+
+  "default_layer_id": "content",
+
+  "conflict_detection": {
+    "check_extensions": [
+      ".lua", ".txt", ".xml", ".info", ".lotheader", ".lotpack", ".bin"
+    ],
+    "ignore_filenames": [
+      "mod.info", "poster.png", "icon.png", "preview.png",
+      "workshop.txt", "readme.md", "readme.txt", "changelog.txt",
+      "license", "license.txt", ".ds_store", "thumbs.db"
+    ],
+    "ignore_path_substrings": [
+      "media/lua/shared/translate/",
+      "media/sound/",
+      "media/textures/ui/"
+    ],
+    "high_risk_paths": [
+      "media/lua/server/items/",
+      "media/maps/",
+      "media/scripts/recipes",
+      "media/scripts/items"
+    ]
+  },
+
+  "console_error_patterns": [
+    {
+      "name": "Lua 运行时异常",
+      "regex": "STACK TRACE|attempted index:|Object tried to call nil|KahluaException",
+      "severity": "ERROR"
+    },
+    {
+      "name": "脚本解析失败",
+      "regex": "ERROR: General.*Script|cannot find item|Unknown item|Recipe .* not found",
+      "severity": "ERROR"
+    },
+    {
+      "name": "缺失前置依赖",
+      "regex": "mod .* requires .*|Could not find required mod",
+      "severity": "ERROR"
+    },
+    {
+      "name": "地图加载告警",
+      "regex": "Map .* not found|Invalid map|WorldDictionary",
+      "severity": "WARN"
+    }
+  ],
+
+  "manual_overrides": {
+    "force_layer": {},
+    "force_after": {},
+    "force_before": {}
+  }
+}

@@ -1,0 +1,6 @@
+name=B42 Local Carparts
+id=B42Local
+description=Synthetic fixture for PZ Mod Manager tests.
+authors=PZ Mod Lab
+version=0.5.1
+require=B42Overhaul

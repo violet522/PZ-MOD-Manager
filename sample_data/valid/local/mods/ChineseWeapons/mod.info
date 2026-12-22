@@ -1,0 +1,7 @@
+name=Weapon Pack 汉化补丁
+id=ChineseWeapons
+description=Pure translation for weapons, maps and mechanics; final overlay layer.
+authors=PZ Mod Lab
+version=1.0.0
+require=WeaponPack
+loadModAfter=WeaponPack,MechanicsTweaks,MapExpansion

@@ -1,0 +1,8 @@
+name=Frostline Weapon Pack
+id=WeaponPack
+description=Weapon content layer, deliberately ordered before MechanicsTweaks by a hard rule.
+authors=PZ Mod Lab
+version=1.0.0
+require=CoreFramework
+loadModAfter=CoreFramework
+loadModBefore=MechanicsTweaks

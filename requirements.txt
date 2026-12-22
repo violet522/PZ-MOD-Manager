@@ -1,0 +1,6 @@
+# 运行依赖
+PySide6>=6.7,<7
+pyinstaller>=6.11
+
+# 开发测试（可选；tests 也可以用标准库 unittest 直接运行）
+pytest>=8.0

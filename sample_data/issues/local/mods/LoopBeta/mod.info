@@ -1,0 +1,7 @@
+name=Loop Beta Framework
+id=LoopBeta
+description=Second half of the cycle.
+authors=PZ Mod Lab
+version=1.0.0
+require=LoopAlpha
+loadModAfter=LoopAlpha

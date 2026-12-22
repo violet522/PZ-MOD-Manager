@@ -1,0 +1,7 @@
+{
+  "schema": "pz-mod-manager-preset/1",
+  "workshop": "../b42/workshop/108600",
+  "local": "../b42/local/mods",
+  "target_version": "41.78.16",
+  "log_path": "../issues/logs"
+}

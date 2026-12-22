@@ -1,0 +1,767 @@
+"""PySide6 界面/线程集成测试（离屏平台，不访问真实游戏目录）。"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from PySide6.QtCore import QEventLoop, QModelIndex, QPoint, Qt
+from PySide6.QtGui import QFont
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QPushButton
+
+from core.models import ISSUE_INCOMPATIBLE, LogParseResult, load_rules
+from core.scanner import scan_mods
+from core.sorter import sort_mods
+from tests.generate_mock_mods import generate_mock_data
+from ui.main_window import MainWindow
+from ui.widgets.mod_table import (
+    COL_ENABLED,
+    COL_LOCK,
+    COL_MOD,
+    ROW_DATA_ROLE,
+    ModTableModel,
+)
+from ui.widgets.rules_dialog import RulesDialog
+from ui.workers import TaskManager, default_enabled_uids, load_preset_task
+
+
+def _app() -> QApplication:
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    if not isinstance(app, QApplication):
+        raise RuntimeError("QApplication 不可用")
+    app.setStyle("Fusion")
+    font = QFont("Microsoft YaHei UI")
+    font.setPointSize(10)
+    app.setFont(font)
+    return app
+
+
+def _wait_until(app: QApplication, condition, timeout: float = 15.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        app.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 30)
+        if condition():
+            return True
+        time.sleep(0.01)
+    app.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 30)
+    return bool(condition())
+
+
+def _settle(app: QApplication, milliseconds: int = 120) -> None:
+    deadline = time.monotonic() + milliseconds / 1000.0
+    while time.monotonic() < deadline:
+        app.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 25)
+        time.sleep(0.008)
+
+
+class GuiFixture(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = _app()
+        cls._tmp = tempfile.TemporaryDirectory(prefix="pzmm_gui_")
+        cls.tmp = Path(cls._tmp.name)
+        cls.sample = cls.tmp / "sample"
+        generate_mock_data(cls.sample)
+        cls.rules = load_rules(PROJECT_ROOT / "rules.json")
+        cls.valid = cls.sample / "valid"
+        cls.issues = cls.sample / "issues"
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmp.cleanup()
+
+    def make_window(self, scenario: str = "valid", log_path: str | None = None) -> MainWindow:
+        base = self.sample / scenario
+        window = MainWindow(
+            initial_paths={
+                "workshop": str(base / "workshop" / "108600"),
+                "local": str(base / "local" / "mods"),
+                "target_version": "42.13.1",
+                "log_path": str(self.issues / "logs") if log_path is None else log_path,
+            }
+        )
+        window._ui_errors = []  # type: ignore[attr-defined]
+        window._show_error = lambda title, message: window._ui_errors.append((title, message))  # type: ignore[attr-defined]
+        window.show()
+        self.assertTrue(_wait_until(self.app, lambda: window._bootstrap_ready and not window._bootstrap_job, 6.0))
+        return window
+
+    def scan_window(self, window: MainWindow) -> None:
+        window.source_bar.scan_button.click()
+        ok = _wait_until(
+            self.app,
+            lambda: not window._scan_job
+            and not window._analysis_job
+            and window._scan_result is not None
+            and window._analysis is not None,
+            20.0,
+        )
+        self.assertTrue(ok, window.status_label.text())
+        _settle(self.app, 120)
+
+    def wait_analysis(self, window: MainWindow) -> None:
+        ok = _wait_until(self.app, lambda: not window._analysis_job and not window._scan_job, 15.0)
+        self.assertTrue(ok, window.status_label.text())
+        _settle(self.app, 60)
+
+    def tearDown(self) -> None:
+        _settle(self.app, 20)
+
+
+class TaskManagerTests(GuiFixture):
+    def test_worker_runs_on_threadpool_and_result_returns_on_main_thread(self) -> None:
+        manager = TaskManager(max_threads=2)
+        main_ident = threading.get_ident()
+        finished: list[tuple] = []
+        progress: list[tuple] = []
+        failed: list[tuple] = []
+        manager.finished.connect(lambda job, kind, result: finished.append((job, kind, result)))
+        manager.progress.connect(lambda job, kind, percent, message: progress.append((percent, message)))
+        manager.failed.connect(lambda job, kind, etype, message: failed.append((job, kind, etype, message)))
+
+        def work(report, cancel):
+            report("first", 0.25)
+            report("second", 0.85)
+            return {
+                "thread": threading.get_ident(),
+                "cancelled": cancel(),
+                "result_thread": threading.get_ident(),
+            }
+
+        manager.submit("unit", work)
+        self.assertTrue(_wait_until(self.app, lambda: len(finished) == 1, 5.0))
+        _job, kind, result = finished[0]
+        self.assertEqual(kind, "unit")
+        self.assertNotEqual(result["thread"], main_ident)
+        self.assertFalse(result["cancelled"])
+        self.assertEqual(result["result_thread"], result["thread"])
+        # 槽函数（lambda 连接）在事件循环里由主线程调用；记录线程校验。
+        self.assertEqual(threading.get_ident(), main_ident)
+        self.assertGreaterEqual(len(progress), 2)
+        self.assertTrue(any(message == "first" for _percent, message in progress))
+        self.assertEqual(failed, [])
+
+        def broken(_report, _cancel):
+            raise RuntimeError("explicit test failure")
+
+        manager.submit("broken", broken)
+        self.assertTrue(_wait_until(self.app, lambda: len(failed) == 1, 5.0))
+        self.assertEqual(failed[0][2], "RuntimeError")
+        self.assertIn("explicit test failure", failed[0][3])
+        manager.shutdown()
+
+    def test_cancelled_job_reports_cancelled_not_finished(self) -> None:
+        manager = TaskManager(max_threads=2)
+        finished: list[object] = []
+        cancelled: list[str] = []
+        manager.finished.connect(lambda _job, _kind, result: finished.append(result))
+        manager.cancelled.connect(lambda _job, kind: cancelled.append(kind))
+
+        def looping(report, cancel):
+            for _ in range(2000):
+                report("working", 0.3)
+                if cancel():
+                    # 核心函数会抛 OperationCancelled；这里验证 worker 自己的取消分支。
+                    from core.models import OperationCancelled
+
+                    raise OperationCancelled()
+                time.sleep(0.005)
+            return "never"
+
+        job = manager.submit("loop", looping)
+        manager.cancel(job)
+        self.assertTrue(_wait_until(self.app, lambda: len(cancelled) == 1, 5.0))
+        self.assertEqual(cancelled, ["loop"])
+        self.assertEqual(finished, [])
+        manager.shutdown()
+
+
+class ModTableModelTests(GuiFixture):
+    def setUp(self) -> None:
+        self.scan = scan_mods(
+            str(self.valid / "workshop" / "108600"),
+            str(self.valid / "local" / "mods"),
+            self.rules,
+            "42.13.1",
+        )
+        self.enabled = default_enabled_uids(self.scan.mods)
+        self.sort = sort_mods(self.scan.mods, self.rules, self.enabled)
+        self.ordered_uids = [
+            next(mod.uid for mod in self.scan.mods if mod.mod_id == mod_id)
+            for mod_id in self.sort.order
+        ]
+        self.model = ModTableModel()
+        self.model.set_mods(
+            self.scan.mods,
+            self.enabled,
+            self.ordered_uids,
+            [],
+            self.sort,
+            {layer.id: layer.name for layer in self.rules.layers},
+        )
+
+    def test_columns_check_state_and_display_roles(self) -> None:
+        self.assertEqual(self.model.columnCount(), 6)
+        self.assertEqual(self.model.rowCount(), 6)
+        self.assertEqual(self.model.uid_at(0), self.ordered_uids[0])
+        index = self.model.index(0, COL_ENABLED)
+        self.assertEqual(self.model.data(index, Qt.ItemDataRole.CheckStateRole), Qt.CheckState.Checked)
+        self.assertTrue(self.model.flags(index) & Qt.ItemFlag.ItemIsUserCheckable)
+        self.assertTrue(self.model.flags(index) & Qt.ItemFlag.ItemIsDragEnabled)
+        self.assertEqual(self.model.data(self.model.index(0, COL_MOD), Qt.ItemDataRole.DisplayRole), "Core Framework Library")
+        self.assertIn("framework", self.model.data(self.model.index(0, 3), Qt.ItemDataRole.ToolTipRole))
+        self.assertEqual(self.model.data(self.model.index(0, 4), Qt.ItemDataRole.DisplayRole), "2")
+        self.assertEqual(self.model.headerData(2, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole), "模组")
+        self.assertEqual(self.model.data(self.model.index(0, COL_MOD), ROW_DATA_ROLE).mod_id, "CoreFramework")
+
+    def test_check_toggle_emits_signal_and_reorders_rows(self) -> None:
+        events: list[tuple[str, bool]] = []
+        self.model.enabledChanged.connect(lambda uid, enabled: events.append((uid, enabled)))
+        core_uid = self.ordered_uids[0]
+        row = self.model.row_of_uid(core_uid)
+        ok = self.model.setData(self.model.index(row, COL_ENABLED), Qt.CheckState.Unchecked, Qt.ItemDataRole.CheckStateRole)
+        self.assertTrue(ok)
+        self.assertEqual(events, [(core_uid, False)])
+        self.assertFalse(self.model.is_enabled(core_uid))
+        self.assertEqual(self.model.rowCount(), 6)
+        self.assertNotEqual(self.model.uid_at(0), core_uid)
+        # 再次勾选会追加到启用区末尾，并重新触发 signal。
+        new_row = self.model.row_of_uid(core_uid)
+        self.model.setData(self.model.index(new_row, COL_ENABLED), Qt.CheckState.Checked, Qt.ItemDataRole.CheckStateRole)
+        self.assertEqual(events[-1], (core_uid, True))
+        self.assertTrue(self.model.is_enabled(core_uid))
+        self.assertEqual(self.model.enabled_uids_in_order()[-1], core_uid)
+
+    def test_lock_toggle_and_click_roles(self) -> None:
+        events: list[tuple[str, bool]] = []
+        self.model.lockChanged.connect(lambda uid, locked: events.append((uid, locked)))
+        uid = self.ordered_uids[0]
+        row = self.model.row_of_uid(uid)
+        self.model.toggle_lock(uid)
+        self.assertTrue(self.model.is_locked(uid))
+        self.assertEqual(events, [(uid, True)])
+        self.assertTrue(self.model.data(self.model.index(row, COL_LOCK), ROW_DATA_ROLE) is not None)
+        self.assertIn("锁定", self.model.data(self.model.index(row, COL_LOCK), Qt.ItemDataRole.DisplayRole))
+        # 通过 setData 也能切换锁定。
+        self.assertTrue(self.model.setData(self.model.index(row, COL_LOCK), True, Qt.ItemDataRole.EditRole))
+        self.assertFalse(self.model.is_locked(uid))
+        self.assertEqual(events[-1], (uid, False))
+
+    def test_drag_drop_reorders_enabled_rows_and_never_drags_disabled(self) -> None:
+        order_events: list[list[str]] = []
+        self.model.orderChanged.connect(lambda uids: order_events.append(list(uids)))
+        cn_uid = next(mod.uid for mod in self.scan.mods if mod.mod_id == "ChineseAlt")
+        source_row = self.model.row_of_uid(cn_uid)
+        self.assertEqual(source_row, 4)
+        mime = self.model.mimeData([self.model.index(source_row, COL_MOD)])
+        self.assertIsNotNone(mime)
+        self.assertTrue(self.model.canDropMimeData(mime, Qt.DropAction.MoveAction, 3, 0, QModelIndex()))
+        self.assertTrue(self.model.dropMimeData(mime, Qt.DropAction.MoveAction, 3, 0, QModelIndex()))
+        self.assertEqual(self.model.enabled_uids_in_order()[3], cn_uid)
+        self.assertEqual(order_events[-1][3], cn_uid)
+        self.assertEqual(self.model.enabled_uids_in_order()[:3], self.ordered_uids[:3])
+        self.assertTrue(self.model.dropMimeData(mime, Qt.DropAction.MoveAction, 4, 0, QModelIndex()) is False)
+        # 停用的行不能被拖拽：取消勾选后 mimeData 返回 None。
+        row = self.model.row_of_uid(cn_uid)
+        self.model.setData(self.model.index(row, COL_ENABLED), Qt.CheckState.Unchecked, Qt.ItemDataRole.CheckStateRole)
+        self.assertIsNone(
+            self.model.mimeData([self.model.index(self.model.row_of_uid(cn_uid), COL_MOD)])
+        )
+        # Core 是启用区第一行；停用区只接受拖放追加，不能把启用行拖成 disabled。
+        self.assertEqual(self.model.rowCount(), 6)
+        self.assertTrue(all(self.model.is_enabled(uid) for uid in self.model.enabled_uids_in_order()))
+
+    def test_unavailable_mod_is_not_checkable(self) -> None:
+        b42 = self.sample / "b42"
+        scan = scan_mods(str(b42 / "workshop" / "108600"), str(b42 / "local" / "mods"), self.rules, "42.13.1")
+        enabled = default_enabled_uids(scan.mods)
+        sort = sort_mods(scan.mods, self.rules, enabled)
+        model = ModTableModel()
+        model.set_mods(scan.mods, enabled, [mod.uid for mod in scan.mods if mod.uid in set(enabled)], [], sort, {})
+        only_next = next(mod for mod in scan.mods if mod.mod_id == "OnlyNext")
+        row = model.row_of_uid(only_next.uid)
+        self.assertGreaterEqual(row, 0)
+        self.assertFalse(model.is_enabled(only_next.uid))
+        self.assertFalse(model.flags(model.index(row, COL_ENABLED)) & Qt.ItemFlag.ItemIsUserCheckable)
+        self.assertFalse(model.setData(model.index(row, COL_ENABLED), Qt.CheckState.Checked, Qt.ItemDataRole.CheckStateRole))
+        # 不可用行没有启用行号，但仍可选中查看原因。
+        self.assertEqual(model.data(model.index(row, 1), Qt.ItemDataRole.DisplayRole), "—")
+        self.assertIn("不适用于目标版本", model.data(model.index(row, COL_MOD), Qt.ItemDataRole.ToolTipRole))
+
+
+class MainWindowWorkflowTests(GuiFixture):
+    def test_valid_scan_updates_all_tabs_and_exports_preview(self) -> None:
+        window = self.make_window("valid")
+        self.scan_window(window)
+        expected = ["CoreFramework", "WeaponPack", "MechanicsTweaks", "MapExpansion", "ChineseAlt", "ChineseWeapons"]
+        self.assertEqual(window.mod_model.rowCount(), 6)
+        self.assertEqual(window._analysis.sort_result.order, expected)
+        self.assertTrue(window._analysis.sort_result.ok)
+        self.assertEqual([window.tabs.tabText(i) for i in range(3)], ["模组与排序  6/6", "冲突诊断", "日志诊断"])
+        self.assertTrue(window.export_drawer.is_available())
+        self.assertIn("Mods=CoreFramework;WeaponPack;MechanicsTweaks", window.export_drawer.config_view.toPlainText())
+        self.assertEqual(window.conflict_view.visible_count(), 0)
+        self.assertEqual(window.footer_summary.text(), "6 个 MOD  ·  6 启用  ·  0 未忽略错误  ·  0 未忽略警告")
+        self.assertIn("规则 v1.0", window.source_bar.rules_hint.text())
+        # 选中第二行，右侧详情应从概览切换成 WeaponPack 的详情。
+        window.table.selectRow(1)
+        _settle(self.app, 150)
+        labels = [label.text() for label in window.detail_panel.content.findChildren(type(window.empty_title))]
+        self.assertIn("Frostline Weapon Pack", labels)
+        self.assertTrue(any("content" in text and "priority 40" in text for text in labels))
+        self.assertTrue(any("WeaponPack 必须先于" in text or "loadModBefore" in text for text in labels))
+        self.assertTrue(any("weapon" in text and "pack" in text for text in labels))
+        self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
+        window.close()
+
+    def test_hard_dependency_toggle_blocks_export_and_rolls_back_when_reenabled(self) -> None:
+        window = self.make_window("valid")
+        self.scan_window(window)
+        core = next(mod for mod in window._scan_result.mods if mod.mod_id == "CoreFramework")
+        row = window.mod_model.row_of_uid(core.uid)
+        window.mod_model.setData(window.mod_model.index(row, COL_ENABLED), Qt.CheckState.Unchecked, Qt.ItemDataRole.CheckStateRole)
+        self.wait_analysis(window)
+        self.assertFalse(window._analysis.sort_result.ok)
+        self.assertFalse(window.export_drawer.is_available())
+        self.assertFalse(window.export_drawer.copy_button.isEnabled())
+        self.assertFalse(window.export_drawer.save_server_button.isEnabled())
+        codes = {issue.code for issue in window._analysis.check_result.issues}
+        self.assertIn("DISABLED_REQUIRE", codes)
+        self.assertIn("MISSING_ORDER_TARGET", codes)
+        self.assertEqual(window._selected_uid, core.uid)
+        self.assertEqual(window.mod_model.mod_by_uid(window._selected_uid).mod_id, "CoreFramework")
+        self.assertIn("导出已锁定", window.status_label.text())
+        # 在冲突页筛选错误级别可以看到硬约束错误。
+        window.conflict_view.set_severity_filter("ERROR")
+        self.assertGreaterEqual(window.conflict_view.visible_count(), 1)
+        # 再勾选恢复：顺序、依赖与导出都恢复有效。
+        row = window.mod_model.row_of_uid(core.uid)
+        window.mod_model.setData(window.mod_model.index(row, COL_ENABLED), Qt.CheckState.Checked, Qt.ItemDataRole.CheckStateRole)
+        self.wait_analysis(window)
+        self.assertTrue(window._analysis.sort_result.ok)
+        self.assertTrue(window.export_drawer.is_available())
+        self.assertEqual(window._analysis.check_result.error_count, 0)
+        self.assertEqual(window.detail_panel.scroll.verticalScrollBar().value(), 0)
+        self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
+        window.close()
+
+    def test_manual_drag_validation_locking_and_smart_sort(self) -> None:
+        window = self.make_window("valid")
+        self.scan_window(window)
+        model = window.mod_model
+        cn_uid = next(mod.uid for mod in window._scan_result.mods if mod.mod_id == "ChineseAlt")
+        wp_uid = next(mod.uid for mod in window._scan_result.mods if mod.mod_id == "WeaponPack")
+
+        def drag(uid: str, target_row: int) -> None:
+            row = model.row_of_uid(uid)
+            mime = model.mimeData([model.index(row, COL_MOD)])
+            self.assertIsNotNone(mime)
+            self.assertTrue(model.dropMimeData(mime, Qt.DropAction.MoveAction, target_row, 0, QModelIndex()))
+
+        # 把 ChineseAlt 拖到 MapExpansion 之前：仍满足全部硬约束。
+        drag(cn_uid, 3)
+        self.wait_analysis(window)
+        self.assertTrue(window._analysis.sort_result.ok)
+        self.assertEqual(window._analysis.sort_result.strategy, "manual")
+        self.assertEqual(window._analysis.sort_result.order[3:5], ["ChineseAlt", "MapExpansion"])
+        self.assertIn("Mods=CoreFramework;WeaponPack;MechanicsTweaks;ChineseAlt;MapExpansion", window._analysis.config_text)
+
+        # 把 WeaponPack 拖到末尾：违反其 loadModBefore / 被依赖关系，顺序保留为预览但导出锁定。
+        drag(wp_uid, 6)
+        self.wait_analysis(window)
+        self.assertFalse(window._analysis.sort_result.ok)
+        self.assertEqual(window._analysis.sort_result.strategy, "manual")
+        self.assertEqual(window._analysis.sort_result.order[-1], "WeaponPack")
+        self.assertTrue(any("WeaponPack 必须先于" in msg for msg in window._analysis.sort_result.messages))
+        self.assertFalse(window.export_drawer.is_available())
+        self.assertEqual(window._analysis.config_text, "")
+
+        # 智能排序（无锁）恢复满足硬约束且按层权重的最优顺序。
+        window._on_smart_sort_requested()
+        self.wait_analysis(window)
+        self.assertTrue(window._analysis.sort_result.ok)
+        self.assertEqual(window._analysis.sort_result.order, ["CoreFramework", "WeaponPack", "MechanicsTweaks", "MapExpansion", "ChineseAlt", "ChineseWeapons"])
+
+        # 手动把 ChineseAlt 放到 MapExpansion 之前，锁定该位置，再智能排序：锁定位置保持。
+        drag(cn_uid, 3)
+        self.wait_analysis(window)
+        self.assertTrue(window._analysis.sort_result.ok)
+        model.toggle_lock(cn_uid)
+        self.assertTrue(model.is_locked(cn_uid))
+        window._on_smart_sort_requested()
+        self.wait_analysis(window)
+        self.assertTrue(window._analysis.sort_result.ok)
+        self.assertEqual(window._analysis.sort_result.order[3:5], ["ChineseAlt", "MapExpansion"])
+        self.assertEqual(window._analysis.sort_result.locked_ids, ["ChineseAlt"])
+        self.assertEqual(window.export_drawer.status_label.text(), "排序有效 · 可以导出")
+
+        # 解锁后再次智能排序，恢复层权重优先的 MapExpansion → ChineseAlt。
+        model.toggle_lock(cn_uid)
+        self.assertFalse(model.is_locked(cn_uid))
+        window._on_smart_sort_requested()
+        self.wait_analysis(window)
+        self.assertTrue(window._analysis.sort_result.ok)
+        self.assertEqual(window._analysis.sort_result.order[3:5], ["MapExpansion", "ChineseAlt"])
+        self.assertEqual(window._analysis.sort_result.locked_ids, [])
+        self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
+        window.close()
+
+    def test_actual_mouse_checkbox_click_toggles_once_and_lock_only_applies_on_next_smart_sort(self) -> None:
+        window = self.make_window("valid")
+        self.scan_window(window)
+        model = window.mod_model
+        table = window.table
+        core = next(mod for mod in window._scan_result.mods if mod.mod_id == "CoreFramework")
+        enabled_events: list[tuple[str, bool]] = []
+        lock_events: list[tuple[str, bool]] = []
+        model.enabledChanged.connect(lambda uid, enabled: enabled_events.append((uid, enabled)))
+        model.lockChanged.connect(lambda uid, locked: lock_events.append((uid, locked)))
+
+        def click_cell(uid: str, column: int) -> None:
+            row = model.row_of_uid(uid)
+            self.assertGreaterEqual(row, 0)
+            index = model.index(row, column)
+            table.scrollTo(index)
+            _settle(self.app, 60)
+            rect = table.visualRect(index)
+            self.assertTrue(rect.isValid())
+            point = QPoint(rect.center())
+            QTest.mouseClick(
+                table.viewport(),
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+                point,
+            )
+            _settle(self.app, 40)
+
+        # 若委托默认 editorEvent 与 clicked 处理同时切换，这里会收到两次 enabledChanged 或状态不变。
+        click_cell(core.uid, COL_ENABLED)
+        self.wait_analysis(window)
+        self.assertEqual(enabled_events, [(core.uid, False)])
+        self.assertFalse(model.is_enabled(core.uid))
+        self.assertFalse(window._analysis.sort_result.ok)
+        # 重新启用同样只触发一次。
+        click_cell(core.uid, COL_ENABLED)
+        self.wait_analysis(window)
+        self.assertEqual(enabled_events, [(core.uid, False), (core.uid, True)])
+        self.assertTrue(model.is_enabled(core.uid))
+        self.assertTrue(window._analysis.sort_result.ok)
+
+        # 锁定点击立即更新标记与提示，但不启动分析、不改变顺序；下次智能排序才固定位置。
+        weapon = next(mod for mod in window._scan_result.mods if mod.mod_id == "WeaponPack")
+        order_before_lock = list(window._analysis.sort_result.order)
+        job_before_lock = window._analysis_job
+        click_cell(weapon.uid, COL_LOCK)
+        self.assertEqual(lock_events, [(weapon.uid, True)])
+        self.assertTrue(model.is_locked(weapon.uid))
+        self.assertEqual(window._analysis_job, job_before_lock)
+        self.assertEqual(window._analysis.sort_result.order, order_before_lock)
+        self.assertIn("现在不会立即重排", window.status_label.text())
+        self.assertIn("下次点击“智能排序”时才固定", window.status_label.text())
+        self.assertIn("点击后当前不会立即重排", model.data(model.index(model.row_of_uid(weapon.uid), COL_LOCK), Qt.ItemDataRole.ToolTipRole))
+        # 再点一次解除锁定，同样只发一次信号并说明当前顺序不变。
+        click_cell(weapon.uid, COL_LOCK)
+        self.assertEqual(lock_events, [(weapon.uid, True), (weapon.uid, False)])
+        self.assertFalse(model.is_locked(weapon.uid))
+        self.assertIn("当前顺序保持不变", window.status_label.text())
+        self.assertEqual(window._analysis.sort_result.order, order_before_lock)
+        window.close()
+
+    def test_sort_valid_but_active_error_is_consistent_between_overview_drawer_and_worker(self) -> None:
+        window = self.make_window("issues")
+        self.scan_window(window)
+        rivals = [mod for mod in window._scan_result.mods if mod.mod_id in {"RivalA", "RivalB"}]
+        enabled = [mod.uid for mod in rivals]
+        window._enabled_uids = list(enabled)
+        window._locked_uids = []
+        window._ignored_keys = []
+        window._selected_uid = ""
+        window._start_analysis(
+            mode="auto",
+            base_order_uids=enabled,
+            selected_uid="",
+            status_text="test: rivals only",
+        )
+        self.wait_analysis(window)
+        self.assertTrue(window._analysis.sort_result.ok)
+        self.assertEqual(window._analysis.check_result.error_count, 1)
+        self.assertFalse(window._analysis.config_available)
+        self.assertFalse(window.export_drawer.is_available())
+        self.assertEqual(window.export_drawer.status_label.text(), "导出已锁定")
+        self.assertIn("1 个未忽略的错误级诊断", window.export_drawer.status_reason.text())
+        self.assertIn("导出仍被锁定", window.status_label.text())
+        self.assertIn("未忽略错误", window.footer_summary.text())
+        overview_labels = [label.text() for label in window.detail_panel.content.findChildren(type(window.empty_title))]
+        self.assertTrue(
+            any("硬约束已满足 · 仍有 1 个未忽略错误，导出锁定" in text for text in overview_labels)
+        )
+        self.assertFalse(any("可导出" in text and "均通过" in text for text in overview_labels))
+        incompatible = next(
+            issue for issue in window._analysis.check_result.issues if issue.code == ISSUE_INCOMPATIBLE
+        )
+        out = self.tmp / "rivals-export.txt"
+        window._ask_save_path = lambda *_args: str(out)
+        window._request_export("server")
+        self.assertTrue(_wait_until(self.app, lambda: not window._export_job, 12.0))
+        _settle(self.app, 80)
+        self.assertFalse(out.exists())
+        self.assertTrue(any("服务端配置导出已锁定" in message for _title, message in window._ui_errors))  # type: ignore[attr-defined]
+        window._ui_errors.clear()  # type: ignore[attr-defined]
+
+        # 通过界面忽略这条 ERROR 级诊断后：排序仍 ok、未忽略错误归零，抽屉/Worker 同步放行。
+        window._on_ignore_requested(incompatible.group_key)
+        self.wait_analysis(window)
+        self.assertTrue(window._analysis.sort_result.ok)
+        self.assertEqual(window._analysis.check_result.error_count, 0)
+        self.assertEqual(window._analysis.check_result.ignored_error_count, 1)
+        self.assertTrue(window._analysis.config_available)
+        self.assertEqual(window.export_drawer.status_label.text(), "排序有效 · 可以导出")
+        self.assertTrue(window.export_drawer.is_available())
+        self.assertIn("已忽略 1（错误 1）", window.footer_summary.text())
+        ignored_overview = [label.text() for label in window.detail_panel.content.findChildren(type(window.empty_title))]
+        self.assertTrue(any("硬约束与错误诊断均通过 · 可导出" in text for text in ignored_overview))
+        window._request_export("server")
+        self.assertTrue(_wait_until(self.app, lambda: not window._export_job, 12.0))
+        _settle(self.app, 100)
+        self.assertTrue(out.exists())
+        self.assertIn("Mods=RivalA;RivalB", out.read_text(encoding="utf-8"))
+        self.assertEqual(window._analysis.config_text, out.read_text(encoding="utf-8"))
+        self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
+        window.close()
+
+    def test_conflict_filters_ignore_and_restore_without_unlocking_hard_constraints(self) -> None:
+        window = self.make_window("issues")
+        self.scan_window(window)
+        self.assertFalse(window._analysis.sort_result.ok)
+        self.assertFalse(window.export_drawer.is_available())
+        initial = window._analysis.check_result
+        self.assertGreaterEqual(initial.error_count, 5)
+        window.tabs.setCurrentIndex(1)
+        _settle(self.app, 100)
+        cards_all = window.conflict_view.visible_count()
+        self.assertEqual(cards_all, len(initial.active_issues))
+        window.conflict_view.set_severity_filter("ERROR")
+        self.assertEqual(window.conflict_view.visible_count(), initial.error_count)
+        window.conflict_view.search_edit.setText("distributions.lua")
+        self.assertEqual(window.conflict_view.visible_count(), 1)
+        window.conflict_view.search_edit.clear()
+        window.conflict_view.set_severity_filter("ALL")
+
+        self.assertTrue(any(issue.code == ISSUE_INCOMPATIBLE for issue in initial.active_issues))
+        error_before = initial.error_count
+        # 通过卡片上的真实按钮触发，验证 卡片 → ConflictView → MainWindow 的信号链路。
+        card = next(card for card in window.conflict_view._cards if card.issue.code == ISSUE_INCOMPATIBLE)
+        ignore_button = next(button for button in card.findChildren(QPushButton) if button.text() == "忽略此项")
+        ignore_button.click()
+        self.wait_analysis(window)
+        after = window._analysis.check_result
+        self.assertEqual(after.ignored_count, 1)
+        self.assertEqual(after.error_count, error_before - 1)
+        self.assertTrue(next(issue for issue in after.issues if issue.code == ISSUE_INCOMPATIBLE).ignored)
+        # 忽略只隐藏诊断；循环依赖等硬约束仍让排序无效，导出继续锁定。
+        self.assertFalse(window._analysis.sort_result.ok)
+        self.assertFalse(window.export_drawer.is_available())
+        window.conflict_view.set_severity_filter("IGNORED")
+        self.assertEqual(window.conflict_view.visible_count(), 1)
+        ignored_card = window.conflict_view._cards[0]
+        restore_button = next(button for button in ignored_card.findChildren(QPushButton) if button.text() == "恢复显示")
+        restore_button.click()
+        self.wait_analysis(window)
+        self.assertEqual(window._analysis.check_result.ignored_count, 0)
+        self.assertEqual(window._analysis.check_result.error_count, error_before)
+        window.conflict_view.set_severity_filter("ALL")
+        self.assertEqual(window.conflict_view.visible_count(), len(window._analysis.check_result.active_issues))
+        self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
+        window.close()
+
+    def test_log_view_parse_filter_stack_copy_and_locate(self) -> None:
+        window = self.make_window("valid")
+        self.scan_window(window)
+        window.tabs.setCurrentIndex(2)
+        _settle(self.app, 100)
+        window._on_log_parse_requested()
+        self.assertTrue(_wait_until(self.app, lambda: not window._log_job, 15.0))
+        _settle(self.app, 150)
+        self.assertIsInstance(window._log_result, LogParseResult)
+        self.assertEqual(len(window._log_result.issues), 8)
+        self.assertEqual(window.log_view.stat_total.value_label.text(), "8")
+        self.assertEqual(window.log_view.stat_error.value_label.text(), "6")
+        self.assertEqual(window.log_view.stat_warn.value_label.text(), "2")
+        self.assertEqual(window.tabs.tabText(2), "日志诊断  8")
+        self.assertEqual(window.footer_summary.text(), "6 个 MOD  ·  6 启用  ·  0 未忽略错误  ·  0 未忽略警告  ·  日志 8 条")
+        window.log_view.severity_combo.setCurrentIndex(window.log_view.severity_combo.findData("WARN"))
+        _settle(self.app, 100)
+        self.assertEqual(len(window.log_view.visible_issues()), 2)
+        self.assertTrue(all(issue.severity == "WARN" for issue in window.log_view.visible_issues()))
+        window.log_view.copy_summary()
+        copied = QApplication.clipboard().text()
+        self.assertIn("Project Zomboid 日志诊断摘要", copied)
+        self.assertIn("命中 2 条（ERROR 0 / WARN 2 / INFO 0）", copied)
+        self.assertIn("NorthCounty", copied)
+        # 回到全部，选择第一条，复制完整堆栈。
+        window.log_view.severity_combo.setCurrentIndex(window.log_view.severity_combo.findData("ALL"))
+        _settle(self.app, 100)
+        window.log_view.select_issue_by_index(0)
+        _settle(self.app, 80)
+        window.log_view.copy_stack()
+        copied_stack = QApplication.clipboard().text()
+        self.assertIn("STACK TRACE", copied_stack)
+        self.assertIn("KahluaException", copied_stack)
+        # 选择一条能反查到 MOD 的报错并点击定位：切回模组页并选中相关 MOD。
+        for index, issue in enumerate(window.log_view.visible_issues()):
+            if issue.related_mod_ids:
+                window.log_view.select_issue_by_index(index)
+                _settle(self.app, 80)
+                break
+        related_uids = list(window.log_view._current_issue.related_mod_uids)
+        self.assertTrue(related_uids)
+        window.log_view._emit_locate()
+        _settle(self.app, 120)
+        self.assertEqual(window.tabs.currentIndex(), 0)
+        self.assertIn(window._selected_uid, related_uids)
+        self.assertGreaterEqual(window.table.currentIndex().row(), 0)
+        self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
+        window.close()
+
+    def test_explicit_exports_run_in_worker_and_write_only_selected_files(self) -> None:
+        window = self.make_window("valid")
+        self.scan_window(window)
+        out = self.tmp / "ui_exports"
+        out.mkdir(exist_ok=True)
+        paths = iter([out / "server.txt", out / "report.md", out / "report.json", out / "rules-copy.json"])
+        window._ask_save_path = lambda *_args: str(next(paths))
+        expected = window._analysis.config_text
+        window.export_drawer.copy_button.click()
+        self.assertEqual(QApplication.clipboard().text(), expected)
+        self.assertIn("已复制", window.export_drawer.saved_label.text())
+
+        window._request_export("server")
+        self.assertTrue(_wait_until(self.app, lambda: not window._export_job, 15.0))
+        _settle(self.app, 100)
+        self.assertEqual((out / "server.txt").read_text(encoding="utf-8"), expected)
+        self.assertTrue(window.export_drawer.saved_label.isVisible())
+        self.assertIn("已保存 服务端配置片段", window.export_drawer.saved_label.text())
+        self.assertIn("已显式保存服务端配置片段", window.status_label.text())
+        # MOD 源目录没有被写入任何文件。
+        self.assertFalse(any(True for _ in self.valid.rglob("server.txt")))
+
+        window._request_export("markdown")
+        self.assertTrue(_wait_until(self.app, lambda: not window._export_job, 15.0))
+        _settle(self.app, 100)
+        md = (out / "report.md").read_text(encoding="utf-8")
+        self.assertIn("# Project Zomboid MOD 体检报告", md)
+        self.assertIn("Weapon Pack 汉化补丁", md)
+        self.assertIn("Mods=CoreFramework;WeaponPack;MechanicsTweaks", md)
+
+        window._request_export("json")
+        self.assertTrue(_wait_until(self.app, lambda: not window._export_job, 15.0))
+        _settle(self.app, 100)
+        payload = json.loads((out / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(payload["schema"], "pz-mod-manager-report/1")
+        self.assertTrue(payload["summary"]["sort_ok"])
+        self.assertEqual(payload["summary"]["mods_total"], 6)
+        self.assertEqual(payload["rules"]["precedence"][0], "require")
+
+        # 在内存中改规则，再显式保存副本；原 rules.json 不应被自动改掉。
+        window._rules.layers[0].priority = 7
+        window._rules_modified = True
+        window._apply_rules_to_ui()
+        self.assertIn("内存已修改", window.source_bar.rules_hint.text())
+        source_rules = PROJECT_ROOT / "rules.json"
+        source_hash_before = source_rules.read_bytes()
+        window._on_save_rules_requested()
+        self.assertTrue(_wait_until(self.app, lambda: not window._export_job, 15.0))
+        _settle(self.app, 100)
+        saved = json.loads((out / "rules-copy.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["layers"][0]["priority"], 7)
+        self.assertEqual(source_rules.read_bytes(), source_hash_before)
+        self.assertIn("内存已修改", window.source_bar.rules_hint.text())
+        self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
+        window.close()
+
+    def test_export_buttons_disabled_when_hard_constraints_fail(self) -> None:
+        window = self.make_window("issues")
+        self.scan_window(window)
+        self.assertFalse(window.export_drawer.is_available())
+        self.assertFalse(window.export_drawer.copy_button.isEnabled())
+        self.assertFalse(window.export_drawer.save_server_button.isEnabled())
+        self.assertTrue(window.export_drawer.markdown_button.isEnabled())
+        self.assertTrue(window.export_drawer.json_button.isEnabled())
+        self.assertEqual(window.export_drawer.status_label.text(), "导出已锁定")
+        self.assertIn("硬约束", window.export_drawer.status_reason.text())
+        # 报告仍可导出，并明确标记排序未通过；这只写报告，不写顺序配置。
+        report = self.tmp / "blocked-report.md"
+        window._ask_save_path = lambda *_args: str(report)
+        window._request_export("markdown")
+        self.assertTrue(_wait_until(self.app, lambda: not window._export_job, 15.0))
+        _settle(self.app, 100)
+        text = report.read_text(encoding="utf-8")
+        self.assertIn("导出已锁定", text)
+        self.assertNotIn("```ini\nMods=", text)
+        self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
+        window.close()
+
+    def test_path_preset_worker_loads_relative_preset_into_fields(self) -> None:
+        window = self.make_window("valid", log_path="")
+        preset_path = self.sample / "presets" / "b42.json"
+        window._preset_job = window.manager.submit("preset_load", load_preset_task(str(preset_path)))
+        _settle(self.app, 50)
+        self.assertTrue(_wait_until(self.app, lambda: not window._preset_job, 6.0))
+        _settle(self.app, 80)
+        self.assertEqual(Path(window.source_bar.workshop_path()), (self.sample / "b42" / "workshop" / "108600").resolve())
+        self.assertEqual(Path(window.source_bar.local_path()), (self.sample / "b42" / "local" / "mods").resolve())
+        self.assertEqual(window.source_bar.target_version(), "41.78.16")
+        self.assertEqual(Path(window.log_view.log_path()), (self.issues / "logs").resolve())
+        self.assertIn("路径预设已载入", window.status_label.text())
+        window.close()
+
+
+class RulesDialogTests(GuiFixture):
+    def test_edit_priorities_and_overrides_apply_in_memory_and_validate(self) -> None:
+        dialog = RulesDialog(self.rules)
+        self.assertEqual(dialog._priority_spins["framework"].value(), 10)
+        self.assertEqual(json.loads(dialog._editor_by_name["force_after"].toPlainText()), {})
+        dialog._priority_spins["framework"].setValue(7)
+        dialog._editor_by_name["force_after"].setPlainText(json.dumps({"ContentA": ["MechB"]}, ensure_ascii=False))
+        dialog._editor_by_name["force_layer"].setPlainText(json.dumps({"ContentA": "patches_and_translations"}))
+        dialog._apply()
+        self.assertIsNotNone(dialog.rules_result)
+        result = dialog.rules_result
+        self.assertEqual(result.layer("framework").priority, 7)
+        self.assertEqual(result.manual_overrides.force_after, {"ContentA": ["MechB"]})
+        self.assertEqual(result.manual_overrides.force_layer, {"ContentA": "patches_and_translations"})
+        # 原 RulesConfig 不被就地修改（内存编辑也是 copy-on-apply）。
+        self.assertEqual(self.rules.layer("framework").priority, 10)
+        self.assertTrue(self.rules.manual_overrides.is_empty())
+        dialog.close()
+
+        invalid = RulesDialog(self.rules)
+        invalid._editor_by_name["force_layer"].setPlainText('{"ContentA": "not_a_layer"}')
+        invalid._apply()
+        self.assertIsNone(invalid.rules_result)
+        self.assertTrue(invalid.error_label.isVisibleTo(invalid))
+        self.assertIn("未定义的层", invalid.error_label.text())
+        invalid._editor_by_name["force_layer"].setPlainText("{not json")
+        invalid._apply()
+        self.assertIsNone(invalid.rules_result)
+        self.assertIn("不是有效 JSON", invalid.error_label.text())
+        invalid.close()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

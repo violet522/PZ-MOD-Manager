@@ -1,0 +1,1617 @@
+"""主窗口：路径/预设栏、三页 Tab、后台任务整合与右侧导出抽屉。"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import QEvent, QItemSelectionModel, QRect, Qt, QTimer, Slot
+from PySide6.QtGui import QColor, QCloseEvent, QKeySequence, QPainter, QPen, QShortcut
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QGraphicsDropShadowEffect,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QSizePolicy,
+    QSplitter,
+    QStackedWidget,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.exporter import server_export_blockers
+from core.models import (
+    SEVERITY_ORDER,
+    CheckResult,
+    LogParseResult,
+    RulesConfig,
+    SortResult,
+)
+from core.scanner import ScanResult, autodetect_game_directories, normalize_version_text
+
+from .widgets.conflict_view import ConflictView
+from .widgets.export_drawer import ExportDrawer
+from .widgets.log_view import LogView
+from .widgets.mod_detail import ModDetailPanel
+from .widgets.mod_table import (
+    COL_ENABLED,
+    COL_LOCK,
+    COL_MOD,
+    ModTableModel,
+    ModTableView,
+)
+from .widgets.rules_dialog import RulesDialog
+from .widgets.source_bar import SourceBar
+from .widgets.theme import APP_STYLESHEET
+from .workers import (
+    AnalysisResult,
+    ExportRequest,
+    ScanAnalysis,
+    TaskManager,
+    bootstrap_task,
+    default_enabled_uids,
+    export_task,
+    load_preset_task,
+    log_parse_task,
+    reanalysis_task,
+    scan_task,
+)
+
+
+class LogoMark(QWidget):
+    """代码内绘制的应用标记，避免依赖外部图标资源。"""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setFixedSize(42, 42)
+
+    def paintEvent(self, _event: QEvent) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#F4B860"))
+        painter.drawRoundedRect(1, 1, 40, 40, 11, 11)
+        painter.setPen(QPen(QColor("#17313A"), 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        # 三条错落的“加载层”像阶梯一样排列，中间用琥珀色小圆点表示当前层。
+        painter.drawLine(11, 13, 30, 13)
+        painter.drawLine(11, 20, 25, 20)
+        painter.drawLine(11, 27, 21, 27)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#17313A"))
+        painter.drawEllipse(25.0, 26.0, 5.0, 5.0)
+
+
+class MainWindow(QMainWindow):
+    def __init__(
+        self,
+        rules_path: str | None = None,
+        initial_paths: dict[str, str] | None = None,
+        auto_scan: bool = False,
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("PZ Mod Manager · 冲突检查与智能加载顺序")
+        self.setMinimumSize(1200, 800)
+        self.resize(1480, 930)
+        if rules_path is None:
+            rules_path = str(Path(__file__).resolve().parent.parent / "rules.json")
+        self._rules_path = os.path.abspath(str(rules_path))
+        self._initial: dict[str, str] = dict(initial_paths or {})
+        self._auto_scan_on_ready = bool(auto_scan)
+        self._closing = False
+
+        self._rules: RulesConfig | None = None
+        self._rules_modified = False
+        self._bootstrap_ready = False
+        self._scan_result: ScanResult | None = None
+        self._analysis: AnalysisResult | None = None
+        self._enabled_uids: list[str] = []
+        self._order_uids: list[str] = []
+        self._locked_uids: list[str] = []
+        self._ignored_keys: list[str] = []
+        self._selected_uid = ""
+        self._log_result: LogParseResult | None = None
+        self._layer_names: dict[str, str] = {}
+        self._committed: dict[str, Any] | None = None
+
+        self._bootstrap_job = ""
+        self._scan_job = ""
+        self._analysis_job = ""
+        self._log_job = ""
+        self._export_job = ""
+        self._detect_job = ""
+        self._preset_job = ""
+        self._export_kind_for_job = ""
+
+        self.setStyleSheet(APP_STYLESHEET)
+        self._build_ui()
+        self._connect_signals()
+        self._sync_export_button()
+        self._update_footer_summary()
+        self._update_tab_labels()
+        self._update_toolbar_state()
+
+        self.manager = TaskManager(self, max_threads=4)
+        self.manager.started.connect(self._on_job_started)
+        self.manager.progress.connect(self._on_job_progress)
+        self.manager.finished.connect(self._on_job_finished)
+        self.manager.failed.connect(self._on_job_failed)
+        self.manager.cancelled.connect(self._on_job_cancelled)
+        QTimer.singleShot(0, self._bootstrap)
+
+    # ================================================================== 界面构建
+    def _build_ui(self) -> None:
+        central = QWidget(self)
+        central.setObjectName("appRoot")
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # ---- 顶栏
+        header = QFrame()
+        header.setObjectName("appHeader")
+        header.setFixedHeight(76)
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(24, 0, 24, 0)
+        header_layout.setSpacing(12)
+        header_layout.addWidget(LogoMark(header))
+        title_block = QVBoxLayout()
+        title_block.setSpacing(0)
+        title = QLabel("PZ Mod Manager")
+        title.setObjectName("headerTitle")
+        subtitle = QLabel("Project Zomboid  ·  MOD 冲突检查、依赖校验与智能加载顺序")
+        subtitle.setObjectName("headerSubtitle")
+        title_block.addWidget(title)
+        title_block.addWidget(subtitle)
+        header_layout.addLayout(title_block)
+        header_layout.addStretch(1)
+        readonly_pill = QLabel("●  本地只读  ·  无网络请求")
+        readonly_pill.setObjectName("headerPill")
+        readonly_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        header_layout.addWidget(readonly_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.rules_button = QPushButton("规则与硬约束")
+        self.rules_button.setObjectName("headerGhostButton")
+        self.rules_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.rules_button.setToolTip("调整分层优先级、编辑 manual_overrides；改动仅进入内存")
+        header_layout.addWidget(self.rules_button)
+        self.export_button = QPushButton("导出中心")
+        self.export_button.setObjectName("headerAccentButton")
+        self.export_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.export_button.setToolTip("打开右侧导出抽屉（Ctrl+E）：服务端片段、Markdown / JSON 报告与规则")
+        header_layout.addWidget(self.export_button)
+        root.addWidget(header)
+
+        # ---- 主体：路径栏 + 三页 Tab
+        body = QWidget()
+        body.setObjectName("bodyArea")
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(20, 13, 20, 11)
+        body_layout.setSpacing(10)
+        self.source_bar = SourceBar(body)
+        body_layout.addWidget(self.source_bar)
+
+        self.tabs = QTabWidget()
+        self.tabs.setObjectName("mainTabs")
+        self.tabs.setUsesScrollButtons(False)
+        self.tabs.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.tabs.addTab(self._build_mods_page(), "模组与排序")
+        self.conflict_view = ConflictView()
+        conflicts_page = QWidget()
+        cp_layout = QVBoxLayout(conflicts_page)
+        cp_layout.setContentsMargins(18, 10, 18, 12)
+        cp_layout.setSpacing(0)
+        cp_layout.addWidget(self.conflict_view)
+        self.tabs.addTab(conflicts_page, "冲突诊断")
+        self.log_view = LogView()
+        logs_page = QWidget()
+        lp_layout = QVBoxLayout(logs_page)
+        lp_layout.setContentsMargins(18, 10, 18, 14)
+        lp_layout.setSpacing(0)
+        lp_layout.addWidget(self.log_view)
+        self.tabs.addTab(logs_page, "日志诊断")
+        body_layout.addWidget(self.tabs, 1)
+        root.addWidget(body, 1)
+
+        # ---- 底部状态栏（非 QStatusBar，方便抽屉悬浮覆盖）
+        footer = QFrame()
+        footer.setObjectName("statusFooter")
+        footer.setFixedHeight(38)
+        footer_layout = QHBoxLayout(footer)
+        footer_layout.setContentsMargins(22, 0, 22, 0)
+        footer_layout.setSpacing(8)
+        self.status_dot = QLabel("●")
+        self.status_dot.setObjectName("statusDot")
+        self.status_dot.setProperty("tone", "info")
+        footer_layout.addWidget(self.status_dot)
+        self.status_label = QLabel("正在初始化…")
+        self.status_label.setObjectName("statusLabel")
+        self.status_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        footer_layout.addWidget(self.status_label, 1)
+        self.busy_bar = QProgressBar()
+        self.busy_bar.setObjectName("busyBar")
+        self.busy_bar.setRange(0, 100)
+        self.busy_bar.setTextVisible(False)
+        self.busy_bar.setFixedWidth(162)
+        self.busy_bar.setVisible(False)
+        footer_layout.addWidget(self.busy_bar)
+        self.footer_summary = QLabel("等待扫描")
+        self.footer_summary.setObjectName("footerSummary")
+        footer_layout.addWidget(self.footer_summary)
+        root.addWidget(footer)
+
+        # ---- 悬浮式右侧导出抽屉（作为 central 的子控件，不挤压布局）
+        self.export_drawer = ExportDrawer(central)
+        shadow = QGraphicsDropShadowEffect(self.export_drawer)
+        shadow.setBlurRadius(34)
+        shadow.setXOffset(-6)
+        shadow.setYOffset(6)
+        shadow.setColor(QColor(13, 35, 45, 80))
+        self.export_drawer.setGraphicsEffect(shadow)
+        self.export_drawer.hide()
+
+        self._install_shortcuts(central)
+
+    def _build_mods_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(18, 11, 18, 16)
+        layout.setSpacing(9)
+
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(4)
+        title_box = QVBoxLayout()
+        title_box.setSpacing(1)
+        title = QLabel("模组与加载顺序")
+        title.setObjectName("pageTitle")
+        subtitle = QLabel("勾选启用 · 拖动启用行排序 · 点击“锁定”固定位置，再按硬约束与分层权重重排。")
+        subtitle.setObjectName("pageSubtitle")
+        title_box.addWidget(title)
+        title_box.addWidget(subtitle)
+        toolbar.addLayout(title_box)
+        toolbar.addStretch(1)
+        self.enable_all_button = QPushButton("全部启用")
+        self.enable_all_button.setObjectName("ghostSmallButton")
+        self.enable_all_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.enable_all_button.setToolTip("启用所有适用于目标版本的模组；重复 ID 会保留为错误提示")
+        toolbar.addWidget(self.enable_all_button)
+        self.disable_all_button = QPushButton("全部停用")
+        self.disable_all_button.setObjectName("ghostSmallButton")
+        self.disable_all_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        toolbar.addWidget(self.disable_all_button)
+        self.reset_button = QPushButton("恢复默认")
+        self.reset_button.setObjectName("ghostSmallButton")
+        self.reset_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.reset_button.setToolTip("恢复默认启用集合（重复 ID 只启用第一个），并清空内存中的锁定 / 忽略 / 手动顺序")
+        toolbar.addWidget(self.reset_button)
+        self.sort_button = QPushButton("智能排序")
+        self.sort_button.setObjectName("outlineAccentButton")
+        self.sort_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sort_button.setToolTip("按硬约束 → 手动覆盖 → 分层权重重排；锁定的行保持当前下标")
+        toolbar.addWidget(self.sort_button)
+        layout.addLayout(toolbar)
+
+        self.mod_model = ModTableModel(self)
+        self.table = ModTableView(self.mod_model)
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setObjectName("modSplitter")
+        self.splitter.setHandleWidth(10)
+        self.splitter.setChildrenCollapsible(False)
+
+        self.table_card = QFrame()
+        self.table_card.setObjectName("tableCard")
+        card_layout = QVBoxLayout(self.table_card)
+        card_layout.setContentsMargins(0, 0, 0, 0)
+        card_layout.setSpacing(0)
+        self.table_stack = QStackedWidget()
+        self.table_stack.setObjectName("tableStack")
+        self.empty_page = self._build_empty_page()
+        table_page = QWidget()
+        table_page_layout = QVBoxLayout(table_page)
+        table_page_layout.setContentsMargins(0, 0, 0, 0)
+        table_page_layout.setSpacing(0)
+        table_page_layout.addWidget(self.table)
+        self.table_stack.addWidget(self.empty_page)
+        self.table_stack.addWidget(table_page)
+        card_layout.addWidget(self.table_stack)
+        self.splitter.addWidget(self.table_card)
+
+        self.detail_panel = ModDetailPanel()
+        self.detail_panel.setMinimumWidth(280)
+        self.detail_panel.setMaximumWidth(370)
+        self.splitter.addWidget(self.detail_panel)
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setStretchFactor(1, 0)
+        self.splitter.setSizes([860, 320])
+        layout.addWidget(self.splitter, 1)
+        return page
+
+    def _build_empty_page(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("emptyPanel")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(30, 30, 30, 30)
+        layout.setSpacing(11)
+        layout.addStretch(2)
+        icon = QLabel("＋")
+        icon.setObjectName("emptyScanIcon")
+        icon.setFixedSize(68, 68)
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(icon, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.empty_title = QLabel("还没有扫描任何 MOD")
+        self.empty_title.setObjectName("emptyTitle")
+        self.empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.empty_title)
+        self.empty_subtitle = QLabel(
+            "填入工坊 108600 和本地 mods 目录，或让工具自动探测。\n"
+            "扫描只读取源目录；排序、忽略与规则编辑都先在内存中预览。"
+        )
+        self.empty_subtitle.setObjectName("emptySubtitle")
+        self.empty_subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_subtitle.setWordWrap(True)
+        self.empty_subtitle.setMaximumWidth(520)
+        layout.addWidget(self.empty_subtitle, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.empty_scan_button = QPushButton("扫描当前路径")
+        self.empty_scan_button.setObjectName("accentButton")
+        self.empty_scan_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        layout.addWidget(self.empty_scan_button, 0, Qt.AlignmentFlag.AlignHCenter)
+        hint = QLabel("支持 Build 41 旧结构 与 Build 42 分层（common + 数字版本层）")
+        hint.setObjectName("emptySubtitle")
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(hint)
+        layout.addStretch(3)
+        return page
+
+    def _install_shortcuts(self, parent: QWidget) -> None:
+        self._shortcut_scan = QShortcut(QKeySequence("Ctrl+Return"), parent)
+        self._shortcut_scan.activated.connect(self._on_scan_requested)
+        self._shortcut_export = QShortcut(QKeySequence("Ctrl+E"), parent)
+        self._shortcut_export.activated.connect(self._toggle_export_drawer)
+        self._shortcut_close = QShortcut(QKeySequence("Escape"), parent)
+        self._shortcut_close.activated.connect(self._on_escape)
+
+    def _connect_signals(self) -> None:
+        self.source_bar.browseWorkshopRequested.connect(self._browse_workshop)
+        self.source_bar.browseLocalRequested.connect(self._browse_local)
+        self.source_bar.scanRequested.connect(self._on_scan_requested)
+        self.source_bar.autoDetectRequested.connect(self._on_auto_detect_requested)
+        self.source_bar.loadPresetRequested.connect(self._on_load_preset_requested)
+        self.source_bar.savePresetRequested.connect(self._on_save_preset_requested)
+        self.empty_scan_button.clicked.connect(self._on_scan_requested)
+        self.enable_all_button.clicked.connect(self._on_enable_all)
+        self.disable_all_button.clicked.connect(self._on_disable_all)
+        self.reset_button.clicked.connect(self._on_restore_defaults)
+        self.sort_button.clicked.connect(self._on_smart_sort_requested)
+        self.mod_model.enabledChanged.connect(self._on_enabled_changed)
+        self.mod_model.lockChanged.connect(self._on_lock_changed)
+        self.mod_model.orderChanged.connect(self._on_order_changed)
+        self.table.clicked.connect(self._on_table_clicked)
+        self.table.selectionModel().currentRowChanged.connect(self._on_current_row_changed)
+        self.conflict_view.ignoreRequested.connect(self._on_ignore_requested)
+        self.conflict_view.unignoreRequested.connect(self._on_unignore_requested)
+        self.conflict_view.locateRequested.connect(self._locate_mod_uid)
+        self.log_view.browseDirectoryRequested.connect(self._browse_log_directory)
+        self.log_view.browseFileRequested.connect(self._browse_log_file)
+        self.log_view.parseRequested.connect(self._on_log_parse_requested)
+        self.log_view.locateModRequested.connect(self._locate_mod_uid)
+        self.log_view.copied.connect(lambda message: self._set_status(message, "ok"))
+        self.export_drawer.closeRequested.connect(self._close_export_drawer)
+        self.export_drawer.copyConfigRequested.connect(self._copy_config)
+        self.export_drawer.saveServerRequested.connect(lambda: self._request_export("server"))
+        self.export_drawer.exportMarkdownRequested.connect(lambda: self._request_export("markdown"))
+        self.export_drawer.exportJsonRequested.connect(lambda: self._request_export("json"))
+        self.export_drawer.saveRulesRequested.connect(self._on_save_rules_requested)
+        self.rules_button.clicked.connect(self._open_rules_dialog)
+        self.export_button.clicked.connect(self._toggle_export_drawer)
+
+    # ================================================================== 基础状态与提示
+    def _set_status(self, text: str, tone: str = "info") -> None:
+        self.status_label.setText(text)
+        self.status_label.setToolTip(text)
+        self.status_dot.setProperty("tone", tone)
+        style = self.status_dot.style()
+        style.unpolish(self.status_dot)
+        style.polish(self.status_dot)
+        self.status_dot.update()
+
+    def _show_error(self, title: str, message: str) -> None:
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(title)
+        box.setText(title)
+        box.setInformativeText(message)
+        box.setStandardButtons(QMessageBox.StandardButton.Ok)
+        box.exec()
+
+    def _hide_progress(self) -> None:
+        self.busy_bar.setVisible(False)
+        self.busy_bar.setValue(0)
+
+    def _foreground_jobs(self) -> list[str]:
+        return [
+            job
+            for job in (
+                self._bootstrap_job,
+                self._scan_job,
+                self._analysis_job,
+                self._log_job,
+                self._export_job,
+                self._detect_job,
+                self._preset_job,
+            )
+            if job
+        ]
+
+    def _hide_progress_if_idle(self) -> None:
+        if not self._foreground_jobs():
+            self._hide_progress()
+
+    def _update_footer_summary(self) -> None:
+        if self._scan_result is None or self._analysis is None:
+            self.footer_summary.setText("等待扫描")
+            return
+        check = self._analysis.check_result
+        text = (
+            f"{len(self._scan_result.mods)} 个 MOD  ·  {len(self._enabled_uids)} 启用  ·  "
+            f"{check.error_count} 未忽略错误  ·  {check.warning_count} 未忽略警告"
+        )
+        if check.ignored_count:
+            text += f"  ·  已忽略 {check.ignored_count}（错误 {check.ignored_error_count}）"
+        if self._log_result is not None:
+            text += f"  ·  日志 {len(self._log_result.issues)} 条"
+        self.footer_summary.setText(text)
+
+    def _update_tab_labels(self) -> None:
+        mods = len(self._scan_result.mods) if self._scan_result else 0
+        self.tabs.setTabText(0, f"模组与排序  {len(self._enabled_uids)}/{mods}" if mods else "模组与排序")
+        if self._analysis is not None:
+            check = self._analysis.check_result
+            active = len(check.active_issues)
+            self.tabs.setTabText(1, f"冲突诊断  {active}" if active else "冲突诊断")
+        else:
+            self.tabs.setTabText(1, "冲突诊断")
+        if self._log_result is not None:
+            self.tabs.setTabText(2, f"日志诊断  {len(self._log_result.issues)}")
+        else:
+            self.tabs.setTabText(2, "日志诊断")
+
+    def _update_toolbar_state(self) -> None:
+        has_mods = self.mod_model.rowCount() > 0
+        busy = bool(self._scan_job or self._analysis_job)
+        for button in (
+            self.enable_all_button,
+            self.disable_all_button,
+            self.reset_button,
+        ):
+            button.setEnabled(has_mods and not busy)
+        self.sort_button.setEnabled(has_mods and not busy)
+
+    def _rules_hint_text(self) -> str:
+        if self._rules is None:
+            return "规则加载中…"
+        text = (
+            f"规则 v{self._rules.version}  ·  {len(self._rules.layers)} 层  ·  "
+            f"{len(self._rules.console_error_patterns)} 条日志模式"
+        )
+        if self._rules_modified:
+            text += "  ·  内存已修改"
+        return text
+
+    def _apply_rules_to_ui(self) -> None:
+        if self._rules is None:
+            return
+        self._layer_names = {layer.id: layer.name for layer in self._rules.layers}
+        self.mod_model.set_layer_names(self._layer_names)
+        self.source_bar.set_rules_hint(self._rules_hint_text())
+
+    # ================================================================== 任务生命周期
+    @Slot(str, str)
+    def _on_job_started(self, job_id: str, kind: str) -> None:
+        if job_id in self._foreground_jobs() and self.busy_bar.value() == 0:
+            self.busy_bar.setValue(1)
+            self.busy_bar.show()
+        _ = kind
+
+    @Slot(str, str, int, str)
+    def _on_job_progress(self, job_id: str, kind: str, percent: int, message: str) -> None:
+        if job_id in self._foreground_jobs():
+            self.busy_bar.setValue(percent)
+            self.busy_bar.show()
+            self._set_status(message, "busy")
+        _ = kind
+
+    @Slot(str, str, object)
+    def _on_job_finished(self, job_id: str, kind: str, result: object) -> None:
+        if kind == "bootstrap":
+            self._on_bootstrap_finished(job_id, result)
+        elif kind == "scan":
+            self._on_scan_finished(job_id, result)
+        elif kind == "analysis":
+            self._on_analysis_finished(job_id, result)
+        elif kind == "logs":
+            self._on_log_finished(job_id, result)
+        elif kind == "export":
+            self._on_export_finished(job_id, result)
+        elif kind == "detect":
+            self._on_detect_finished(job_id, result)
+        elif kind == "preset_load":
+            self._on_preset_finished(job_id, result)
+
+    @Slot(str, str, str, str)
+    def _on_job_failed(self, job_id: str, kind: str, error_type: str, message: str) -> None:
+        if kind == "bootstrap":
+            self._on_bootstrap_failed(job_id, error_type, message)
+        elif kind == "scan":
+            self._on_scan_failed(job_id, error_type, message)
+        elif kind == "analysis":
+            self._on_analysis_failed(job_id, error_type, message)
+        elif kind == "logs":
+            self._on_log_failed(job_id, error_type, message)
+        elif kind == "export":
+            self._on_export_failed(job_id, error_type, message)
+        elif kind == "detect":
+            self._on_aux_failed(job_id, "自动探测失败", message)
+        elif kind == "preset_load":
+            self._on_aux_failed(job_id, "载入路径预设失败", message)
+
+    @Slot(str, str)
+    def _on_job_cancelled(self, job_id: str, kind: str) -> None:
+        if kind == "scan" and job_id == self._scan_job:
+            self._scan_job = ""
+            self.source_bar.set_scan_running(False)
+            self._hide_progress_if_idle()
+            self._update_toolbar_state()
+            self._set_status("扫描已取消", "info")
+        elif kind == "analysis" and job_id == self._analysis_job:
+            self._analysis_job = ""
+            self._hide_progress_if_idle()
+            self._update_toolbar_state()
+        elif kind == "logs" and job_id == self._log_job:
+            self._log_job = ""
+            self.log_view.set_busy(False)
+            self._hide_progress_if_idle()
+
+    # ================================================================== 启动：加载规则与探测
+    def _bootstrap(self) -> None:
+        if self._closing:
+            return
+        function = lambda _progress, _cancel: bootstrap_task(self._rules_path, True)  # noqa: E731
+        self._bootstrap_job = self.manager.submit("bootstrap", function)
+        self._set_status("正在后台加载规则并探测游戏目录…", "busy")
+
+    def _on_bootstrap_finished(self, job_id: str, result: object) -> None:
+        if job_id != self._bootstrap_job:
+            return
+        self._bootstrap_job = ""
+        data = result if isinstance(result, dict) else {}
+        rules = data.get("rules")
+        detected = data.get("detected", {}) if isinstance(data.get("detected", {}), dict) else {}
+        if not isinstance(rules, RulesConfig):
+            self._bootstrap_ready = False
+            self.source_bar.set_rules_hint("规则加载失败")
+            self._hide_progress_if_idle()
+            self._set_status("规则加载失败：后台任务没有返回有效的 RulesConfig。", "error")
+            self._show_error("规则加载失败", "后台任务没有返回有效的 RulesConfig，请检查 rules.json。")
+            return
+        self._rules = rules
+        self._rules_modified = False
+        self._bootstrap_ready = True
+        self._apply_rules_to_ui()
+
+        workshop = (
+            self._initial["workshop"]
+            if "workshop" in self._initial
+            else detected.get("workshop", "")
+        )
+        local = (
+            self._initial["local"]
+            if "local" in self._initial
+            else detected.get("local", "")
+        )
+        version = self._initial.get("target_version") or self.source_bar.target_version()
+        log_path = (
+            self._initial["log_path"]
+            if "log_path" in self._initial
+            else detected.get("logs", "")
+        )
+        self.source_bar.set_paths(workshop, local, version)
+        self.log_view.set_log_path(log_path)
+        self._default_log_dir = detected.get("zomboid_dir") or detected.get("logs", "")
+        hint = (
+            "已加载规则 · 工坊与本地路径可随时修改后扫描"
+            if workshop
+            else "已加载规则 · 未自动找到工坊 108600，可手动选择路径"
+        )
+        self.source_bar.source_hint.setText(hint)
+        self._hide_progress_if_idle()
+        self._set_status("环境已就绪：规则已加载，路径已自动探测。点击“扫描并检查”开始。", "ok")
+        if self._auto_scan_on_ready:
+            self._auto_scan_on_ready = False
+            QTimer.singleShot(0, self._on_scan_requested)
+
+    def _on_bootstrap_failed(self, job_id: str, error_type: str, message: str) -> None:
+        if job_id != self._bootstrap_job:
+            return
+        self._bootstrap_job = ""
+        self._hide_progress()
+        self.source_bar.set_rules_hint("规则加载失败")
+        self._set_status(f"规则加载失败：{message}", "error")
+        self._show_error(
+            "规则加载失败",
+            f"{message}\n\n规则文件：{self._rules_path}\n请修复 JSON 后重新启动，或使用 --rules 指定其他规则文件。",
+        )
+
+    # ================================================================== 扫描
+    def _browse_workshop(self) -> None:
+        selected = self._choose_directory("选择工坊目录（通常以 108600 结尾）", self.source_bar.workshop_path())
+        if selected:
+            self.source_bar.set_paths(workshop=selected)
+            self.source_bar.source_hint.setText("已选择工坊目录；可继续填写本地 MOD 目录，或直接扫描。")
+
+    def _browse_local(self) -> None:
+        selected = self._choose_directory("选择本地 MOD 目录（通常为 Zomboid/mods）", self.source_bar.local_path())
+        if selected:
+            self.source_bar.set_paths(local=selected)
+            self.source_bar.source_hint.setText("已选择本地 MOD 目录；工坊目录可同时保留。")
+
+    def _choose_directory(self, title: str, current: str) -> str:
+        start = current or str(Path.home())
+        return QFileDialog.getExistingDirectory(self, title, start)
+
+    def _on_scan_requested(self) -> None:
+        if self._closing:
+            return
+        if not self._bootstrap_ready or self._rules is None:
+            self._set_status("规则仍在加载，请稍候再扫描。", "info")
+            return
+        version = self.source_bar.target_version()
+        try:
+            version = normalize_version_text(version)
+        except ValueError as exc:
+            self._show_error("目标版本无效", str(exc))
+            return
+        self.source_bar.version_combo.setCurrentText(version)
+        # 取消旧任务；旧任务的结果/失败信号因为 job id 不再匹配会被忽略。
+        if self._scan_job:
+            self.manager.cancel(self._scan_job)
+            self._scan_job = ""
+        if self._analysis_job:
+            self.manager.cancel(self._analysis_job)
+            self._analysis_job = ""
+        workshop = self.source_bar.workshop_path()
+        local = self.source_bar.local_path()
+        function = scan_task(
+            workshop,
+            local,
+            version,
+            self._rules_path,
+            rules_override=self._rules,
+            auto_detect_empty=not workshop and not local,
+        )
+        self._scan_job = self.manager.submit("scan", function)
+        self.source_bar.set_scan_running(True)
+        self._update_toolbar_state()
+        self.busy_bar.setValue(1)
+        self.busy_bar.show()
+        self._set_status("正在后台只读扫描 MOD、计算文件哈希并分析约束…", "busy")
+
+    def _on_scan_finished(self, job_id: str, result: object) -> None:
+        if job_id != self._scan_job:
+            return
+        self._scan_job = ""
+        self.source_bar.set_scan_running(False)
+        if not isinstance(result, ScanAnalysis):
+            self._hide_progress()
+            self._set_status("扫描任务返回了意外结果。", "error")
+            return
+        scan_result = result.scan_result
+        self.source_bar.set_paths(
+            scan_result.workshop_path,
+            scan_result.local_path,
+            scan_result.target_version,
+        )
+        self._rules = result.rules
+        self._apply_rules_to_ui()
+        self._scan_result = scan_result
+        self._analysis = None
+        self._selected_uid = ""
+        self._locked_uids = []
+        self._ignored_keys = []
+        self._log_result = None
+        self.log_view.clear_result()
+        self.export_drawer.clear_saved()
+        # 新扫描先装载完整模组清单，再把首轮分析结果应用到表格。
+        selection_model = self.table.selectionModel()
+        selection_model.blockSignals(True)
+        try:
+            self.mod_model.set_mods(
+                scan_result.mods,
+                result.analysis.enabled_uids,
+                result.analysis.order_uids,
+                [],
+                result.analysis.sort_result,
+                self._layer_names,
+            )
+        finally:
+            selection_model.blockSignals(False)
+        self._commit_analysis(result.analysis)
+        self._hide_progress_if_idle()
+        self._update_toolbar_state()
+        count = len(scan_result.mods)
+        scan_warnings = list(scan_result.warnings)
+        status = f"扫描完成：发现 {count} 个 MOD，共 {sum(len(mod.files) for mod in scan_result.mods)} 个待检文件。"
+        if scan_warnings:
+            status += f" 有 {len(scan_warnings)} 条路径提示（悬停查看）。"
+        self._set_status(status, "ok" if count else "info")
+        if scan_warnings:
+            self.status_label.setToolTip("\n".join(scan_warnings))
+        if count == 0:
+            self.empty_title.setText("没有发现可分析的 MOD")
+            self.empty_subtitle.setText(
+                "没有扫描到带 mod.info 或 B42 版本层的目录。\n"
+                "请确认工坊路径以 108600 结尾、本地路径为 Zomboid/mods 根目录，然后重试。"
+            )
+        else:
+            self.empty_title.setText("还没有扫描任何 MOD")
+            self.empty_subtitle.setText(
+                "填入工坊 108600 和本地 mods 目录，或让工具自动探测。\n"
+                "扫描只读取源目录；排序、忽略与规则编辑都先在内存中预览。"
+            )
+
+    def _on_scan_failed(self, job_id: str, error_type: str, message: str) -> None:
+        if job_id != self._scan_job:
+            return
+        self._scan_job = ""
+        self.source_bar.set_scan_running(False)
+        self._hide_progress_if_idle()
+        self._update_toolbar_state()
+        self._set_status(f"扫描失败：{message}", "error")
+        self._show_error("扫描或分析失败", message)
+
+    # ================================================================== 分析提交、提交态与回滚
+    def _start_analysis(
+        self,
+        *,
+        mode: str,
+        base_order_uids: list[str],
+        status_text: str,
+        selected_uid: str | None = None,
+    ) -> None:
+        if self._scan_result is None or self._rules is None:
+            return
+        if self._analysis_job:
+            self.manager.cancel(self._analysis_job)
+            self._analysis_job = ""
+        if selected_uid is not None:
+            self._selected_uid = selected_uid
+        enabled = [uid for uid in self._enabled_uids if any(mod.uid == uid for mod in self._scan_result.mods)]
+        enabled_set = set(enabled)
+        self._enabled_uids = enabled
+        self._locked_uids = [uid for uid in self._locked_uids if uid in enabled_set]
+        ignored = list(self._ignored_keys)
+        function = reanalysis_task(
+            self._scan_result.mods,
+            self._rules,
+            enabled,
+            ignored,
+            mode=mode,
+            base_order_uids=list(base_order_uids),
+            locked_uids=list(self._locked_uids),
+        )
+        self._analysis_job = self.manager.submit("analysis", function)
+        self.busy_bar.setValue(1)
+        self.busy_bar.show()
+        self._set_status(status_text, "busy")
+        self._update_toolbar_state()
+
+    def _commit_analysis(self, result: AnalysisResult) -> None:
+        """把成功结果应用到模型/面板，并记录可回滚的已提交状态。"""
+        self._analysis = result
+        self._enabled_uids = list(result.enabled_uids)
+        self._order_uids = list(result.order_uids)
+        self._ignored_keys = list(result.ignored_keys)
+        self._locked_uids = [uid for uid in self._locked_uids if uid in set(self._enabled_uids)]
+        layer_result = result.sort_result
+        selection_model = self.table.selectionModel()
+        selection_model.blockSignals(True)
+        try:
+            self.mod_model.apply_analysis(
+                self._enabled_uids,
+                self._order_uids,
+                self._locked_uids,
+                layer_result,
+                self._layer_names,
+            )
+            self._select_uid_inner(self._selected_uid)
+        finally:
+            selection_model.blockSignals(False)
+        self._committed = {
+            "analysis": result,
+            "enabled_uids": list(self._enabled_uids),
+            "order_uids": list(self._order_uids),
+            "ignored_keys": list(self._ignored_keys),
+            "locked_uids": list(self._locked_uids),
+        }
+        self.conflict_view.set_result(result.check_result)
+        self._refresh_export_drawer()
+        self._update_tab_labels()
+        self._update_footer_summary()
+        self._update_toolbar_state()
+        self.table_stack.setCurrentIndex(1 if self.mod_model.rowCount() else 0)
+        self._update_detail_for_selected()
+
+    def _refresh_export_drawer(self) -> None:
+        analysis = self._analysis
+        if analysis is None or self._scan_result is None:
+            self.export_drawer.set_preview("", False, "", enabled_count=0, has_mods=False)
+            return
+        sort_result = analysis.sort_result
+        blockers = server_export_blockers(
+            sort_result, analysis.check_result, analysis.config_text
+        )
+        reason = "；".join(blockers[:2])
+        if len(blockers) > 2:
+            reason += f"；等共 {len(blockers)} 项"
+        self.export_drawer.set_preview(
+            analysis.config_text,
+            not blockers,
+            reason,
+            enabled_count=len(self._enabled_uids),
+            has_mods=len(self._scan_result.mods) > 0,
+        )
+
+    def _restore_committed_after_failure(self) -> None:
+        committed = self._committed
+        if committed is None:
+            return
+        prior: AnalysisResult = committed["analysis"]
+        self._analysis = prior
+        self._enabled_uids = list(committed["enabled_uids"])
+        self._order_uids = list(committed["order_uids"])
+        self._ignored_keys = list(committed["ignored_keys"])
+        self._locked_uids = [
+            uid for uid in committed["locked_uids"] if uid in set(self._enabled_uids)
+        ]
+        selection_model = self.table.selectionModel()
+        selection_model.blockSignals(True)
+        try:
+            self.mod_model.apply_analysis(
+                self._enabled_uids,
+                self._order_uids,
+                self._locked_uids,
+                prior.sort_result,
+                self._layer_names,
+            )
+            self._select_uid_inner(self._selected_uid)
+        finally:
+            selection_model.blockSignals(False)
+        self.conflict_view.set_result(prior.check_result)
+        self._refresh_export_drawer()
+        self._update_tab_labels()
+        self._update_footer_summary()
+        self._update_toolbar_state()
+        self.table_stack.setCurrentIndex(1 if self.mod_model.rowCount() else 0)
+        self._update_detail_for_selected()
+
+    def _on_analysis_finished(self, job_id: str, result: object) -> None:
+        if job_id != self._analysis_job:
+            return
+        self._analysis_job = ""
+        if not isinstance(result, AnalysisResult):
+            self._hide_progress_if_idle()
+            self._set_status("分析任务返回了意外结果。", "error")
+            return
+        self._commit_analysis(result)
+        self._hide_progress_if_idle()
+        self._update_toolbar_state()
+        blockers = server_export_blockers(
+            result.sort_result, result.check_result, result.config_text
+        )
+        if result.sort_result.ok:
+            if blockers:
+                self._set_status(
+                    "硬约束已满足，但导出仍被锁定：" + "；".join(blockers[:2])
+                    + ("…" if len(blockers) > 2 else ""),
+                    "info",
+                )
+            elif result.sort_result.strategy == "manual":
+                self._set_status("手动顺序通过全部硬约束；可以继续拖拽、或点击“智能排序”按分层权重重排。", "ok")
+            else:
+                self._set_status("智能排序完成：全部硬约束满足，服务端配置片段已更新。", "ok")
+        else:
+            self._set_status(
+                "硬约束尚未满足：" + (result.sort_result.messages[0] if result.sort_result.messages else "存在排序冲突")
+                + (" 等" if len(result.sort_result.messages) > 1 else "")
+                + "。导出已锁定，详见“冲突诊断”。",
+                "error",
+            )
+
+    def _on_analysis_failed(self, job_id: str, error_type: str, message: str) -> None:
+        if job_id != self._analysis_job:
+            return
+        self._analysis_job = ""
+        self._hide_progress_if_idle()
+        self._restore_committed_after_failure()
+        self._set_status(f"分析失败，已恢复上一次有效预览：{message}", "error")
+        self._show_error("重新分析失败", message)
+
+    # ================================================================== 表格、勾选、锁定与拖动
+    def _on_table_clicked(self, index: Any) -> None:
+        # 自绘委托的 editorEvent 返回 False，因此勾选/锁定只在点击处理里切换一次；
+        # 详见 ModTableDelegate.editorEvent 与 ModTableView.keyPressEvent。
+        if not index.isValid():
+            return
+        uid = self.mod_model.uid_at(index.row())
+        mod = self.mod_model.mod_by_uid(uid)
+        if mod is None:
+            return
+        if index.column() == COL_ENABLED:
+            if not mod.selectable:
+                self._set_status(f"不可启用：{mod.unavailable_reason or '缺少模组 ID'}", "info")
+                return
+            self.mod_model.setData(
+                index,
+                Qt.CheckState.Unchecked if self.mod_model.is_enabled(uid) else Qt.CheckState.Checked,
+                Qt.ItemDataRole.CheckStateRole,
+            )
+        elif index.column() == COL_LOCK:
+            if self.mod_model.is_enabled(uid):
+                self.mod_model.toggle_lock(uid)
+
+    def _on_current_row_changed(self, current: Any, _previous: Any) -> None:
+        if not current.isValid():
+            return
+        uid = self.mod_model.uid_at(current.row())
+        if not uid:
+            return
+        self._selected_uid = uid
+        self._update_detail_for_selected()
+        self.detail_panel.scroll_to_top()
+
+    def _select_uid_inner(self, uid: str) -> None:
+        """调用方必须已阻塞 selectionModel 信号；这里只做选中/滚动。"""
+        self.table.clearSelection()
+        row = self.mod_model.row_of_uid(uid) if uid else -1
+        if row < 0:
+            return
+        index = self.mod_model.index(row, COL_MOD)
+        self.table.selectionModel().setCurrentIndex(
+            index,
+            QItemSelectionModel.SelectionFlag.ClearAndSelect
+            | QItemSelectionModel.SelectionFlag.Rows,
+        )
+        self.table.scrollTo(index, QAbstractItemView_PositionAtCenter)
+
+    def _restore_selection(self) -> None:
+        selection_model = self.table.selectionModel()
+        selection_model.blockSignals(True)
+        try:
+            self._select_uid_inner(self._selected_uid)
+        finally:
+            selection_model.blockSignals(False)
+        self._update_detail_for_selected()
+
+    def _on_enabled_changed(self, uid: str, enabled: bool) -> None:
+        if self._scan_result is None or self._rules is None:
+            return
+        self._selected_uid = uid
+        if enabled:
+            if uid not in self._enabled_uids:
+                self._enabled_uids.append(uid)
+        else:
+            self._enabled_uids = [item for item in self._enabled_uids if item != uid]
+            self._locked_uids = [item for item in self._locked_uids if item != uid]
+        enabled_set = set(self._enabled_uids)
+        self._locked_uids = [item for item in self._locked_uids if item in enabled_set]
+        base_order = self.mod_model.enabled_uids_in_order()
+        self._order_uids = list(base_order)
+        self._start_analysis(
+            mode="auto",
+            base_order_uids=base_order,
+            selected_uid=uid,
+            status_text="正在重新排序并检查依赖、文件覆盖与地图重叠…",
+        )
+
+    def _on_lock_changed(self, uid: str, locked: bool) -> None:
+        mod = self.mod_model.mod_by_uid(uid)
+        if locked:
+            if uid not in self._locked_uids:
+                self._locked_uids.append(uid)
+        else:
+            self._locked_uids = [item for item in self._locked_uids if item != uid]
+        if self._committed is not None:
+            enabled_set = set(self._committed["enabled_uids"])
+            self._committed["locked_uids"] = [
+                item for item in self._committed["locked_uids"] if item in enabled_set and item != uid
+            ]
+            if locked and uid in enabled_set:
+                self._committed["locked_uids"].append(uid)
+        self._selected_uid = uid
+        self._restore_selection()
+        name = mod.display_name if mod else uid
+        if locked:
+            self._set_status(
+                f"已锁定 {name} 的当前顺序位置：现在不会立即重排；下次点击“智能排序”时才固定"
+                "该位置，硬约束仍优先。",
+                "info",
+            )
+        else:
+            self._set_status(
+                f"已解除 {name} 的顺序锁定：当前顺序保持不变；下次“智能排序”起不再固定该位置。",
+                "info",
+            )
+
+    def _on_order_changed(self, uids: list[str]) -> None:
+        if self._scan_result is None or self._rules is None:
+            return
+        self._order_uids = list(uids)
+        self._start_analysis(
+            mode="manual",
+            base_order_uids=list(uids),
+            selected_uid=self._selected_uid,
+            status_text="正在验证拖拽后的顺序是否满足全部硬约束…",
+        )
+
+    def _on_smart_sort_requested(self) -> None:
+        if self._scan_result is None or self._rules is None:
+            return
+        base_order = self.mod_model.enabled_uids_in_order()
+        self._start_analysis(
+            mode="auto",
+            base_order_uids=base_order,
+            selected_uid=self._selected_uid,
+            status_text="正在按硬约束、手动覆盖与分层权重智能排序…",
+        )
+
+    def _on_enable_all(self) -> None:
+        if self._scan_result is None or self._rules is None:
+            return
+        current = list(self._enabled_uids)
+        for mod in self._scan_result.mods:
+            if mod.selectable and mod.uid not in current:
+                current.append(mod.uid)
+        self._enabled_uids = current
+        self._locked_uids = [uid for uid in self._locked_uids if uid in set(current)]
+        self._start_analysis(
+            mode="auto",
+            base_order_uids=current,
+            selected_uid=self._selected_uid,
+            status_text="正在启用全部可用模组并重新分析…",
+        )
+
+    def _on_disable_all(self) -> None:
+        if self._scan_result is None or self._rules is None:
+            return
+        self._enabled_uids = []
+        self._locked_uids = []
+        self._selected_uid = ""
+        self._start_analysis(
+            mode="auto",
+            base_order_uids=[],
+            selected_uid="",
+            status_text="正在停用全部模组并重新分析…",
+        )
+
+    def _on_restore_defaults(self) -> None:
+        if self._scan_result is None or self._rules is None:
+            return
+        enabled = default_enabled_uids(self._scan_result.mods)
+        self._enabled_uids = list(enabled)
+        self._locked_uids = []
+        self._ignored_keys = []
+        self._order_uids = list(enabled)
+        if self._selected_uid and not any(mod.uid == self._selected_uid for mod in self._scan_result.mods):
+            self._selected_uid = ""
+        self._start_analysis(
+            mode="auto",
+            base_order_uids=enabled,
+            selected_uid=self._selected_uid,
+            status_text="正在恢复默认启用集合、解锁并清除忽略项…",
+        )
+
+    # ================================================================== 冲突忽略 / 定位 / 详情
+    def _on_ignore_requested(self, group_key: str) -> None:
+        if not group_key or group_key in self._ignored_keys:
+            return
+        self._ignored_keys.append(group_key)
+        base_order = self.mod_model.enabled_uids_in_order()
+        self._start_analysis(
+            mode="manual",
+            base_order_uids=base_order,
+            selected_uid=self._selected_uid,
+            status_text="已忽略该诊断组（仅隐藏提示，不解除硬约束），正在刷新…",
+        )
+
+    def _on_unignore_requested(self, group_key: str) -> None:
+        if group_key not in self._ignored_keys:
+            return
+        self._ignored_keys = [item for item in self._ignored_keys if item != group_key]
+        base_order = self.mod_model.enabled_uids_in_order()
+        self._start_analysis(
+            mode="manual",
+            base_order_uids=base_order,
+            selected_uid=self._selected_uid,
+            status_text="已恢复显示该诊断，正在刷新…",
+        )
+
+    def _locate_mod_uid(self, uid: str, path: str = "") -> None:
+        if self.mod_model.mod_by_uid(uid) is None:
+            self._set_status("该条目在当前扫描结果中不存在，可能已停用或被移除。", "info")
+            return
+        self._selected_uid = uid
+        self.tabs.setCurrentIndex(0)
+        self._restore_selection()
+        mod = self.mod_model.mod_by_uid(uid)
+        suffix = f"  ·  {path}" if path else ""
+        self._set_status(f"已定位到模组：{mod.display_name if mod else uid}{suffix}", "info")
+
+    def _update_detail_for_selected(self) -> None:
+        analysis = self._analysis
+        check = analysis.check_result if analysis is not None else None
+        sort_result = analysis.sort_result if analysis is not None else SortResult()
+        mod = self.mod_model.mod_by_uid(self._selected_uid) if self._selected_uid else None
+        if mod is None:
+            if self._scan_result is None:
+                self.detail_panel.show_empty()
+            else:
+                overview_check = check if check is not None else CheckResult()
+                overview_sort = sort_result
+                blockers = server_export_blockers(
+                    overview_sort,
+                    overview_check,
+                    analysis.config_text if analysis is not None else "",
+                )
+                self.detail_panel.show_overview(
+                    self._scan_result.mods,
+                    self._enabled_uids,
+                    overview_sort,
+                    overview_check,
+                    self._layer_names,
+                    export_blockers=blockers,
+                )
+            return
+        layer_id = sort_result.layer_by_mod.get(mod.mod_id, "")
+        if not layer_id and self._rules is not None:
+            layer_id = self._rules.default_layer_id
+        layer_name = self._layer_names.get(layer_id, layer_id or "未分层")
+        priority = sort_result.priority_by_mod.get(mod.mod_id)
+        reason = sort_result.reasons.get(mod.mod_id, "")
+        issues: list[Any] = []
+        if check is not None:
+            issues = [issue for issue in check.issues if mod.uid in issue.mod_uids]
+            issues.sort(key=lambda issue: (issue.ignored, SEVERITY_ORDER.get(issue.severity, 9), issue.code, issue.title))
+        row = self.mod_model.row_of_uid(mod.uid)
+        enabled = mod.uid in set(self._enabled_uids) and row >= 0 and self.mod_model.is_enabled(mod.uid)
+        self.detail_panel.show_mod(
+            mod,
+            layer_id=layer_id,
+            layer_name=layer_name,
+            priority=priority,
+            reason=reason,
+            enabled=enabled,
+            locked=mod.uid in set(self._locked_uids),
+            position=row + 1 if enabled else None,
+            issue_count=len(issues),
+            issues=issues,
+        )
+        self.detail_panel.scroll_to_top()
+
+    # ================================================================== 规则对话框
+    def _open_rules_dialog(self) -> None:
+        if self._rules is None:
+            self._set_status("规则尚未加载完成，请稍候。", "info")
+            return
+        dialog = RulesDialog(self._rules, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted or dialog.rules_result is None:
+            return
+        self._rules = dialog.rules_result
+        self._rules_modified = True
+        self._apply_rules_to_ui()
+        self._set_status("规则已更新到内存（尚未写盘）：重新分层并排序…", "info")
+        if self._scan_result is not None:
+            base_order = self.mod_model.enabled_uids_in_order()
+            self._start_analysis(
+                mode="auto",
+                base_order_uids=base_order,
+                selected_uid=self._selected_uid,
+                status_text="正在应用内存规则：重新分层、排序并检查冲突…",
+            )
+
+    # ================================================================== 日志
+    def _browse_log_directory(self) -> None:
+        start = self.log_view.log_path() or str(Path.home())
+        selected = QFileDialog.getExistingDirectory(self, "选择包含 console.txt / coop-console.txt 的目录", start)
+        if selected:
+            self.log_view.set_log_path(selected)
+
+    def _browse_log_file(self) -> None:
+        start = self.log_view.log_path() or str(Path.home())
+        files, _filter = QFileDialog.getOpenFileNames(
+            self,
+            "选择 console.txt 或 coop-console.txt",
+            start,
+            "Project Zomboid 控制台 (console.txt coop-console.txt);;文本文件 (*.txt);;所有文件 (*)",
+        )
+        if not files:
+            return
+        names = {Path(item).name.casefold() for item in files}
+        if len(files) > 1 and names.issubset({"console.txt", "coop-console.txt"}):
+            parents = {str(Path(item).parent) for item in files}
+            self.log_view.set_log_path(parents.pop() if len(parents) == 1 else files[0])
+        else:
+            self.log_view.set_log_path(files[0])
+
+    def _on_log_parse_requested(self) -> None:
+        if not self._bootstrap_ready or self._rules is None:
+            self._set_status("规则仍在加载，请稍候再解析日志。", "info")
+            return
+        target = self.log_view.log_path()
+        if not target:
+            # 没有填写时使用启动时探测到的 Zomboid 目录。
+            detected_log = getattr(self, "_default_log_dir", "")
+            if not detected_log:
+                self._show_error("请选择日志位置", "请填写日志目录（例如 C:\\Users\\你\\Zomboid）或直接选择 console.txt / coop-console.txt。")
+                return
+            target = detected_log
+            self.log_view.set_log_path(target)
+        if self._log_job:
+            self.manager.cancel(self._log_job)
+            self._log_job = ""
+        mods = list(self._scan_result.mods) if self._scan_result else []
+        enabled = list(self._enabled_uids)
+        function = log_parse_task(target, self._rules, mods, enabled)
+        self._log_job = self.manager.submit("logs", function)
+        self.log_view.set_busy(True)
+        self.busy_bar.setValue(1)
+        self.busy_bar.show()
+        self._set_status("正在后台解析控制台日志并反查已安装 MOD…", "busy")
+
+    def _on_log_finished(self, job_id: str, result: object) -> None:
+        if job_id != self._log_job:
+            return
+        self._log_job = ""
+        self.log_view.set_busy(False)
+        if not isinstance(result, LogParseResult):
+            self._hide_progress_if_idle()
+            self._set_status("日志任务返回了意外结果。", "error")
+            return
+        self._log_result = result
+        self.log_view.set_result(result)
+        self._update_tab_labels()
+        self._update_footer_summary()
+        self._hide_progress_if_idle()
+        if result.missing_files:
+            self._set_status(
+                f"日志解析完成：{len(result.issues)} 条命中；{len(result.missing_files)} 个文件无法读取。",
+                "info",
+            )
+        elif result.issues:
+            self._set_status(
+                f"日志解析完成：扫描 {len(result.scanned_files)} 个文件，命中 {len(result.issues)} 条（ERROR {result.error_count} / WARN {result.warn_count}）。",
+                "ok",
+            )
+        else:
+            self._set_status(
+                f"日志解析完成：扫描 {len(result.scanned_files)} 个文件，未匹配到规则中的报错。",
+                "ok",
+            )
+
+    def _on_log_failed(self, job_id: str, error_type: str, message: str) -> None:
+        if job_id != self._log_job:
+            return
+        self._log_job = ""
+        self.log_view.set_busy(False)
+        self._hide_progress_if_idle()
+        self._set_status(f"日志解析失败：{message}", "error")
+        self._show_error("日志解析失败", message)
+
+    # ================================================================== 自动探测 / 路径预设
+    def _on_auto_detect_requested(self) -> None:
+        if self._detect_job:
+            self.manager.cancel(self._detect_job)
+            self._detect_job = ""
+        function = lambda _progress, _cancel: autodetect_game_directories()  # noqa: E731
+        self._detect_job = self.manager.submit("detect", function)
+        self.busy_bar.setValue(2)
+        self.busy_bar.show()
+        self._set_status("正在后台探测本机工坊 108600、Zomboid/mods 与日志目录…", "busy")
+
+    def _on_detect_finished(self, job_id: str, result: object) -> None:
+        if job_id != self._detect_job:
+            return
+        self._detect_job = ""
+        self._hide_progress_if_idle()
+        detected = result if isinstance(result, dict) else {}
+        if detected.get("workshop"):
+            self.source_bar.set_paths(workshop=detected["workshop"])
+        if detected.get("local"):
+            self.source_bar.set_paths(local=detected["local"])
+        if not self.log_view.log_path() and detected.get("logs"):
+            self.log_view.set_log_path(detected["logs"])
+        self._default_log_dir = detected.get("zomboid_dir") or detected.get("logs", "")
+        if detected.get("workshop"):
+            self.source_bar.source_hint.setText("自动探测完成：已填入工坊 108600 与本地 MOD 目录")
+            self._set_status("自动探测完成：已更新路径，点击“扫描并检查”开始只读分析。", "ok")
+        else:
+            self.source_bar.source_hint.setText("自动探测完成：未找到工坊 108600，可手动选择或保留留空")
+            self._set_status("未自动找到 Steam 工坊 108600；本地默认路径已填入，可手动选择工坊目录。", "info")
+
+    def _on_aux_failed(self, job_id: str, title: str, message: str) -> None:
+        if job_id == self._detect_job:
+            self._detect_job = ""
+        if job_id == self._preset_job:
+            self._preset_job = ""
+        self._hide_progress_if_idle()
+        self._set_status(f"{title}：{message}", "error")
+        self._show_error(title, message)
+
+    def _on_load_preset_requested(self) -> None:
+        filename, _filter = QFileDialog.getOpenFileName(
+            self,
+            "载入路径预设",
+            str(Path.home()),
+            "路径预设 (*.json);;所有文件 (*)",
+        )
+        if not filename:
+            return
+        if self._preset_job:
+            self.manager.cancel(self._preset_job)
+            self._preset_job = ""
+        self._preset_job = self.manager.submit("preset_load", load_preset_task(filename))
+        self.busy_bar.setValue(2)
+        self.busy_bar.show()
+        self._set_status("正在后台读取路径预设…", "busy")
+
+    def _on_preset_finished(self, job_id: str, result: object) -> None:
+        if job_id != self._preset_job:
+            return
+        self._preset_job = ""
+        self._hide_progress_if_idle()
+        if not isinstance(result, dict):
+            self._set_status("路径预设内容无效。", "error")
+            return
+        self.source_bar.set_paths(
+            result.get("workshop", ""),
+            result.get("local", ""),
+            result.get("target_version") or self.source_bar.target_version(),
+        )
+        self.log_view.set_log_path(result.get("log_path", ""))
+        self.source_bar.source_hint.setText("已载入路径预设；点击“扫描并检查”开始只读分析。")
+        self._set_status("路径预设已载入：工坊、本地目录、目标版本与日志位置已更新（不会自动扫描）。", "ok")
+
+    def _on_save_preset_requested(self) -> None:
+        if not self._bootstrap_ready or self._rules is None:
+            self._set_status("规则仍在加载，请稍候。", "info")
+            return
+        default_name = "pz-mod-manager-preset.json"
+        path = self._ask_save_path("保存路径预设", default_name, "路径预设 (*.json)", ".json")
+        if not path:
+            return
+        preset = {
+            "schema": "pz-mod-manager-preset/1",
+            "workshop": self.source_bar.workshop_path(),
+            "local": self.source_bar.local_path(),
+            "target_version": self.source_bar.target_version(),
+            "log_path": self.log_view.log_path(),
+        }
+        self._start_aux_export("preset", path, preset)
+
+    def _start_aux_export(self, kind: str, path: str, preset: dict[str, str] | None = None) -> None:
+        if self._rules is None:
+            return
+        if self._export_job:
+            self._set_status("已有导出任务正在进行，请等待其完成后再试。", "info")
+            return
+        mods = list(self._scan_result.mods) if self._scan_result else []
+        request = ExportRequest(
+            kind=kind,
+            destination=path,
+            mods=mods,
+            rules=self._rules,
+            target_version=self.source_bar.target_version(),
+            workshop_path=self.source_bar.workshop_path(),
+            local_path=self.source_bar.local_path(),
+            preset=preset,
+        )
+        self._export_kind_for_job = kind
+        self._export_job = self.manager.submit("export", export_task(request))
+        self.busy_bar.setValue(2)
+        self.busy_bar.show()
+        self._set_status("正在后台显式写出文件…", "busy")
+
+    # ================================================================== 导出抽屉与显式保存
+    def _sync_export_button(self) -> None:
+        self.export_button.setText("收起导出" if self.export_drawer.isVisible() else "导出中心")
+
+    def _position_export_drawer(self) -> None:
+        if not hasattr(self, "export_drawer"):
+            return
+        width = 390
+        margin = 10
+        x = max(margin, self.width() - width - margin)
+        y = 86
+        height = max(280, self.height() - y - margin)
+        self.export_drawer.setGeometry(QRect(x, y, width, height))
+
+    def _toggle_export_drawer(self) -> None:
+        if self.export_drawer.isVisible():
+            self._close_export_drawer()
+        else:
+            self._refresh_export_drawer()
+            self._position_export_drawer()
+            self.export_drawer.show()
+            self.export_drawer.raise_()
+            self._sync_export_button()
+
+    def _close_export_drawer(self) -> None:
+        self.export_drawer.hide()
+        self._sync_export_button()
+
+    def _on_escape(self) -> None:
+        if self.export_drawer.isVisible():
+            self._close_export_drawer()
+
+    def _copy_config(self) -> None:
+        if self._analysis is None or not self._analysis.config_available:
+            self._set_status("当前没有可复制的有效服务端配置片段。", "info")
+            return
+        QApplication.clipboard().setText(self._analysis.config_text.rstrip("\n") + "\n")
+        self.export_drawer.show_saved("已复制 Mods= / WorkshopItems= 片段到剪贴板。")
+        self._set_status("已复制服务端配置片段到剪贴板（没有写入任何文件）。", "ok")
+
+    def _default_save_start(self, filename: str) -> str:
+        try:
+            from PySide6.QtCore import QStandardPaths
+
+            base = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
+        except Exception:
+            base = ""
+        return str(Path(base or str(Path.home())) / filename)
+
+    def _ask_save_path(self, title: str, default_name: str, file_filter: str, suffix: str) -> str:
+        filename, _selected = QFileDialog.getSaveFileName(
+            self, title, self._default_save_start(default_name), file_filter
+        )
+        if not filename:
+            return ""
+        path = Path(filename)
+        if not path.suffix:
+            path = Path(str(path) + suffix)
+        return str(path)
+
+    def _request_export(self, kind: str) -> None:
+        if self._scan_result is None or self._analysis is None or self._rules is None:
+            self._set_status("请先完成扫描并等待分析结束。", "info")
+            return
+        if self._analysis_job or self._scan_job:
+            self._set_status("分析任务尚未完成，请等待其结束再导出，避免写出过期顺序。", "info")
+            return
+        if self._export_job:
+            self._set_status("已有导出任务正在进行，请等待其完成后再试。", "info")
+            return
+        if kind in ("server", "markdown", "json") and not self.export_drawer.isVisible():
+            self._toggle_export_drawer()
+        specs = {
+            "server": ("保存服务端配置片段（显式保存，仅 .txt）", "server-settings-snippet.txt", "服务端配置片段 (*.txt)", ".txt"),
+            "markdown": ("导出 Markdown 诊断报告", "pz-mod-report.md", "Markdown 报告 (*.md)", ".md"),
+            "json": ("导出 JSON 诊断报告", "pz-mod-report.json", "JSON 报告 (*.json)", ".json"),
+        }
+        title, default_name, file_filter, suffix = specs[kind]
+        path = self._ask_save_path(title, default_name, file_filter, suffix)
+        if not path:
+            return
+        request = ExportRequest(
+            kind=kind,
+            destination=path,
+            mods=list(self._scan_result.mods),
+            rules=self._rules,
+            target_version=self._scan_result.target_version,
+            workshop_path=self._scan_result.workshop_path,
+            local_path=self._scan_result.local_path,
+            enabled_uids=list(self._enabled_uids),
+            order_uids=self.mod_model.enabled_uids_in_order(),
+            ignored_keys=list(self._ignored_keys),
+            log_result=self._log_result,
+        )
+        self._export_kind_for_job = kind
+        self._export_job = self.manager.submit("export", export_task(request))
+        self.busy_bar.setValue(2)
+        self.busy_bar.show()
+        self._set_status("正在后台复核硬约束并显式写出导出文件…", "busy")
+
+    def _on_save_rules_requested(self) -> None:
+        if self._rules is None:
+            self._set_status("规则尚未加载完成，请稍候。", "info")
+            return
+        if self._export_job:
+            self._set_status("已有导出任务正在进行，请等待其完成后再试。", "info")
+            return
+        path = self._ask_save_path("保存 rules.json", "rules.json", "规则文件 (*.json)", ".json")
+        if path:
+            self._start_aux_export("rules", path)
+
+    def _on_export_finished(self, job_id: str, result: object) -> None:
+        if job_id != self._export_job:
+            return
+        self._export_job = ""
+        kind = self._export_kind_for_job
+        self._export_kind_for_job = ""
+        self._hide_progress_if_idle()
+        path = getattr(result, "path", "")
+        labels = {
+            "server": "服务端配置片段",
+            "markdown": "Markdown 诊断报告",
+            "json": "JSON 诊断报告",
+            "rules": "rules.json",
+            "preset": "路径预设",
+        }
+        label = labels.get(kind, "导出文件")
+        if kind == "rules" and path and self._rules is not None:
+            if self._rules.source_path and os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(self._rules.source_path)):
+                self._rules_modified = False
+                self.source_bar.set_rules_hint(self._rules_hint_text())
+                message = f"已保存 {label}：\n{path}\n内存规则已与源文件同步。"
+            else:
+                message = f"已保存 {label} 副本：\n{path}\n当前内存规则仍保持“已修改”状态，不会自动覆盖源规则文件。"
+        else:
+            message = f"已保存 {label}：\n{path}"
+        if self.export_drawer.isVisible():
+            self.export_drawer.show_saved(message)
+        elif kind in ("markdown", "json", "server", "rules"):
+            self._refresh_export_drawer()
+            self._position_export_drawer()
+            self.export_drawer.show()
+            self.export_drawer.raise_()
+            self.export_drawer.show_saved(message)
+            self._sync_export_button()
+        self._set_status(f"已显式保存{labels.get(kind, '导出文件')}：{path}", "ok")
+
+    def _on_export_failed(self, job_id: str, error_type: str, message: str) -> None:
+        if job_id != self._export_job:
+            return
+        self._export_job = ""
+        self._export_kind_for_job = ""
+        self._hide_progress_if_idle()
+        if isinstance(error_type, str) and error_type in ("ExportBlockedError", "Blocked"):
+            self._set_status(message, "error")
+        else:
+            self._set_status(f"导出失败：{message}", "error")
+        self._show_error("导出未完成", message)
+
+    # ================================================================== 窗口生命周期
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        self._position_export_drawer()
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        self._position_export_drawer()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._closing = True
+        for job in (
+            self._bootstrap_job,
+            self._scan_job,
+            self._analysis_job,
+            self._log_job,
+            self._export_job,
+            self._detect_job,
+            self._preset_job,
+        ):
+            if job:
+                self.manager.cancel(job)
+        self.manager.shutdown()
+        super().closeEvent(event)
+
+
+QAbstractItemView_PositionAtCenter = QAbstractItemView.ScrollHint.PositionAtCenter

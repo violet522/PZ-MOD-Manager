@@ -1,0 +1,5 @@
+name=B42 Overhaul Legacy Root
+id=B42Overhaul
+description=Legacy B41 fallback root that must be ignored when a B42 layer is selected.
+authors=PZ Mod Lab
+version=41.78.0

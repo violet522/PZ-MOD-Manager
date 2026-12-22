@@ -1,0 +1,5 @@
+name=Next B42 Only
+id=OnlyNext
+description=No common layer and no numeric layer <= 42.13.1, so unavailable for that target.
+authors=PZ Mod Lab
+version=2.0.0

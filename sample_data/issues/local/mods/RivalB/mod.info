@@ -1,0 +1,6 @@
+name=Combat Rival Pack Beta
+id=RivalB
+description=Mutual incompatibility with RivalA.
+authors=PZ Mod Lab
+version=1.0.0
+incompatible=RivalA

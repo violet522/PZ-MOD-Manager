@@ -1,0 +1,5 @@
+name=Zombie Loot Overhaul
+id=ConflictCoreB
+description=Loaded after ConflictCoreA in the stable tie-break order.
+authors=PZ Mod Lab
+version=1.0.0

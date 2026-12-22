@@ -1,0 +1,5 @@
+name=Core Framework Library
+id=CoreFramework
+description=Shared framework with lib/ and api/ paths.
+authors=PZ Mod Lab
+version=1.0.0

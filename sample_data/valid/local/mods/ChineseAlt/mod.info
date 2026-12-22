@@ -1,0 +1,7 @@
+name=Combat Mechanics 汉化补丁
+id=ChineseAlt
+description=Pure translation: contains no checkable files after ignore_path_substrings.
+authors=PZ Mod Lab
+version=1.0.0
+require=CoreFramework
+loadModAfter=CoreFramework,MechanicsTweaks

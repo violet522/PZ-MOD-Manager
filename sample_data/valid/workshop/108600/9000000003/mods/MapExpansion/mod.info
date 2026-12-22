@@ -1,0 +1,7 @@
+name=Over the River Map Expansion
+id=MapExpansion
+description=Map layer with lotheader/lotpack; requires mechanics and weapon content.
+authors=PZ Mod Lab
+version=1.0.0
+require=CoreFramework
+loadModAfter=CoreFramework,MechanicsTweaks

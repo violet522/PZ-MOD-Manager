@@ -1,0 +1,6 @@
+name=HUD Rebalance Fix
+id=StrayOrder
+description=loadModAfter references a missing hard-order target.
+authors=PZ Mod Lab
+version=1.0.0
+loadModAfter=NotInstalled

@@ -1,0 +1,6 @@
+name=Orphan Mechanics
+id=NeedsMissing
+description=Requires a mod that does not exist in either scan root.
+authors=PZ Mod Lab
+version=1.0.0
+require=CoreNotInstalled

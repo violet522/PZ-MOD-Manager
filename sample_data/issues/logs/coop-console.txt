@@ -1,0 +1,4 @@
+LOG  : General f:1> PZ Mod Manager synthetic coop-console.txt
+ERROR: General f:33> Recipe FrostlineAmmo not found
+	at media/scripts/FrostlineWeapons.txt:10
+WARN  : General f:40> Invalid map entry NorthCounty at 40_20

@@ -1,0 +1,20 @@
+LOG  : General f:0> PZ Mod Manager synthetic console.txt
+LOG  : General f:12> Loading 12 mods
+ERROR: General f:1234> mod NeedsMissing requires CoreNotInstalled
+ERROR: General f:1300> attempted index: getDistribution of non-table
+STACK TRACE
+-----------------------------------------
+function: applyLootTable
+	media/lua/server/items/distributions.lua:42
+-----------------------------------------
+java.lang.RuntimeException: KahluaException
+	at se.krka.kahlua.vm.KahluaThread.call(KahluaThread.java:123)
+
+ERROR: General f:1500> Script cannot find item Base.FrostlineAmmo
+WARN  : General f:1700> Map NorthCounty not found
+ERROR: General f:1800> LoopAlpha: KahluaException while loading LoopAlpha
+ERROR: General f:1900> STACK TRACE while resolving RivalA / RivalB
+function: resolveRival
+	media/lua/shared/RivalAlpha.lua:7
+
+LOG  : General f:2000> Scanning finished

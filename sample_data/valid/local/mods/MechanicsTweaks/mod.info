@@ -1,0 +1,7 @@
+name=Combat & Loot Mechanics
+id=MechanicsTweaks
+description=Server item distributions: mechanics layer, must load after WeaponPack.
+authors=PZ Mod Lab
+version=1.0.0
+require=CoreFramework
+loadModAfter=CoreFramework

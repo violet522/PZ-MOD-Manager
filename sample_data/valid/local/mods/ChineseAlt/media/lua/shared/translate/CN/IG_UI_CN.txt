@@ -1,0 +1,1 @@
+IGUI_Test=机制文本（Combat Mechanics 汉化补丁）

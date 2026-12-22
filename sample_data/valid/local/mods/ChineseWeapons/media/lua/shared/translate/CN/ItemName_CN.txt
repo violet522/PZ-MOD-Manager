@@ -1,0 +1,1 @@
+ItemName_FrostlineRifle=霜线步枪

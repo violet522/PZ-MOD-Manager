@@ -1,0 +1,1 @@
+IGUI_Test=机制文本（Weapon Pack 汉化补丁）

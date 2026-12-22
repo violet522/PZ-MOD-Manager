@@ -1,0 +1,5 @@
+name=Twin Installation Alpha
+id=TwinMod
+description=First duplicate folder with id TwinMod; shares TwinShared.lua with Beta.
+authors=PZ Mod Lab
+version=1.0.0

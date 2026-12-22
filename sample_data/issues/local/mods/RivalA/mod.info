@@ -1,0 +1,6 @@
+name=Combat Rival Pack Alpha
+id=RivalA
+description=Explicit one-sided incompatible declaration against RivalB.
+authors=PZ Mod Lab
+version=1.0.0
+incompatible=RivalB

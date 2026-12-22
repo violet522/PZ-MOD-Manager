@@ -1,0 +1,9 @@
+module Frostline
+{
+    item FrostlineRifle
+    {
+        DisplayName = Frostline Rifle,
+        Type = Weapon,
+        Weight = 3.2,
+    }
+}

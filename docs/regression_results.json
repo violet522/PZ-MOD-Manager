@@ -1,0 +1,32 @@
+{
+  "schema": "pz-mod-manager-regression/1",
+  "sample_dir": "C:\\Users\\sdalh\\Documents\\deepseek-harness\\default-workspace\\pz_mod_manager\\sample_data",
+  "passed": 4,
+  "total": 4,
+  "checks": [
+    {
+      "key": "circular_dependency",
+      "title": "循环依赖",
+      "passed": true,
+      "details": "LoopAlpha ↔ LoopBeta；SortResult.ok=False；1 条 CIRCULAR_DEPENDENCY / ERROR；硬约束成环，导出必须锁定"
+    },
+    {
+      "key": "missing_prerequisite",
+      "title": "缺少必需前置",
+      "passed": true,
+      "details": "NeedsMissing require CoreNotInstalled；SortResult.ok=False；排序问题包含缺前置=True；MISSING_REQUIRE 诊断=1 条 / ERROR"
+    },
+    {
+      "key": "high_risk_overwrite_translate",
+      "title": "高风险文件覆盖 + translate 不误报",
+      "passed": true,
+      "details": "高风险覆盖：media/lua/server/items/distributions.lua 为 ERROR，涉及 ConflictCoreA/NeedsMissing/ConflictCoreB；translate：原始共享者 3 个（MechanicsTweaks/ChineseAlt/ChineseWeapons），进入待检清单=0，翻译类 FILE_OVERWRITE=0，candidate=false=True"
+    },
+    {
+      "key": "lock_then_smart_sort",
+      "title": "锁定后智能排序",
+      "passed": true,
+      "details": "auto=CoreFramework → WeaponPack → MechanicsTweaks → MapExpansion → ChineseAlt → ChineseWeapons；手动顺序通过=True；锁定 ChineseAlt 后智能排序=CoreFramework → WeaponPack → MechanicsTweaks → ChineseAlt → MapExpansion → ChineseWeapons （ok=True，locked_ids=['ChineseAlt']）；解除锁定后恢复=CoreFramework → WeaponPack → MechanicsTweaks → MapExpansion → ChineseAlt → ChineseWeapons"
+    }
+  ]
+}

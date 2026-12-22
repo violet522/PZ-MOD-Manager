@@ -1,0 +1,7 @@
+name=Loop Alpha Content
+id=LoopAlpha
+description=Part of a two-node hard constraint cycle.
+authors=PZ Mod Lab
+version=1.0.0
+require=LoopBeta
+loadModAfter=LoopBeta
