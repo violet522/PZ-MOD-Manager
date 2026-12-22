@@ -337,3 +337,7 @@ pz_mod_manager/
 ---
 
 PZ Mod Manager 1.0.0 · PySide6 · 全程本地离线
+
+
+
+你都看到这了，证明你也不简单。该软件是由Gemini建工，大肥鱼实施所完成的。有BUG建议直接问肥鱼。
