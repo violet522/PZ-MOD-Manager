@@ -12,9 +12,10 @@ QThreadPool (max 4)
     ├─ scan_task: 读取规则 → 扫描目录 → 解 mod.info → 哈希 → 排序 → 冲突检查 → 片段预览
     ├─ reanalysis_task: 拓扑排序 / 手动顺序验证 → 检查 → 重新预览
     ├─ log_parse_task: 发现日志 → 解码 → 正则/堆栈 → MOD 反查
-    ├─ export_task: 重检当前顺序与错误 → 单机纯 ID 清单 / default.txt 备份 / 排序快照 / 报告 → 原子写文件
+    ├─ export_task: 重检当前顺序与错误 → 单机纯 ID 清单 / default.txt 备份 / 状态快照 / 报告 → 原子写文件
     ├─ diff_task: 只读解析参考清单（JSON/TXT/INI） → 对比当前排序后的启用清单
-    ├─ load_order_snapshot_task: 只读读取 pz-mod-order/1 快照
+    ├─ load_order_snapshot_task / state_autoload: 只读读取 pz-mod-state/1 或 legacy 快照
+    ├─ state_autosave / state_exit_save: 合并写入程序自身状态（last_state.json）
     ├─ bootstrap / detect / preset_load（bootstrap/detect 同时做只读版本探测）
     └─ WorkerSignals.progress / finished / failed / cancelled
         │ 显式 QueuedConnection 到 TaskManager 的槽
@@ -25,7 +26,7 @@ QThreadPool (max 4)
 - `FunctionWorker` 是 `QRunnable`，持有 `threading.Event` 取消令牌；核心循环在扫描文件、哈希分块、分析前后检查取消。被新任务取代的旧任务结果因 `job_id` 不匹配被主线程丢弃。
 - `TaskManager` 的 Qt 信号只从主线程发出。进度信号按百分比/时间节流；异常转为 `failed(job_id, kind, error_type, message)`，取消转为 `cancelled`，不会杀死线程池。
 - `core/` 不导入 Qt。它可被独立单元测试，仅通过调用方提供的 `progress(message, fraction)` 与 `cancel()` 协作。
-- 写盘（包括规则、路径预设、单机纯 ID 清单、`default.txt` 备份与排序快照）只发生在 `export_task` 的后台线程；`diff_task` 与 `load_order_snapshot_task` 只读参考/快照文件，不写盘。文件选择对话框、剪贴板复制、Diff 结果弹窗与 UI 状态属于主线程。
+- 写盘（包括规则、路径预设、单机纯 ID 清单、`default.txt` 备份、手动状态快照与自动 `last_state.json`）只发生在后台 Worker；`diff_task`、`load_order_snapshot_task` 与 `state_autoload` 只读参考/快照文件，不写盘。正常退出时先取消其他任务并把最终快照交给后台 `state_exit_save`，主线程只做短暂等待，不在主线程直接做文件 I/O。文件选择对话框、剪贴板复制、Diff 结果弹窗与 UI 状态属于主线程。
 
 ## 数据流
 
@@ -37,9 +38,10 @@ QThreadPool (max 4)
 6. **单机纯 ID 清单**：`analysis_core` 在 `order_export_blockers()` 为空时用 `render_singleplayer_manifest()` 为 `newline` / `semicolon` / `comma` 生成预览；`MainWindow._refresh_export_drawer` 把预览与锁定原因传给 `ExportDrawer`，复制仅写剪贴板，保存通过 `ExportRequest.manifest_format` 进入 `export_task(kind="manifest")`。Worker 重新验证顺序与诊断后调用 `export_singleplayer_manifest()`（只写 `.txt`、共用 `ensure_safe_destination` 与原子写）；一旦阻断则抛 `ExportBlockedError`，不产生文件。
 7. **参考清单 / 存档 Diff**：`MainWindow._on_compare_reference_requested` 先检查 `order_export_blockers()`，再让用户选择参考文件；`diff_task` 用 `load_reference_file()` 在后台只读解析，`diff_against_reference()` 按双方共有 MOD 的相对位次识别顺序变化，产出 `ModListDiff`。完成槽只打开 `DiffDialog` 并由其“复制 Markdown 摘要”写剪贴板；参考文件不经过任何写路径，也不进入 `protected_roots` 逻辑。
 8. **`default.txt` 备份副本**：`MainWindow._request_export("default_backup")` 在弹出另存为前先核对 `order_export_blockers()`；`export_task(kind="default_backup")` 重算并验证后调用 `render_default_backup()`（标准 `VERSION = 1,` / `mods { mod = … }` / `maps { map = … }`；mods 严格按顺序，maps 从启用 MOD 的 `media/maps/<文件夹>` 按加载顺序去重）和 `export_default_backup()`。后者在任何写盘前先经 `is_game_default_txt_path()` 拒绝任何以 `Zomboid/mods/default.txt` 结尾的目标，再走 `ensure_safe_destination()` 与原子写；界面只通过“另存为”取得目标，不提供默认游戏路径。
-9. **排序快照**：`MainWindow._on_save_order_requested` 读取当前界面启用顺序、锁定项、忽略项与目标版本，经 `build_order_snapshot()` 生成 `pz-mod-order/1` 对象，通过 `export_task(kind="order_snapshot")` 后台原子写入用户显式选择的 JSON；`_on_load_order_requested` 经 `load_order_snapshot_task` 后台只读解析 `OrderSnapshot`，`apply_order_snapshot()` 按 `mod_id` 大小写不敏感映射当前可启用模组、缺失项记录到 `missing_mod_ids`；`MainWindow` 将启用/顺序/锁定/忽略状态写入运行时，再调用 `_start_analysis(mode="manual", base_order_uids=..., locked_uids=...)` 触发后台 `reanalysis_task`，并用 `_pending_order_notice` 在分析完成状态中显示“温和跳过”/目标版本差异等提示。快照不修改目标版本字段本身。
-10. **自动版本探测**：`autodetect_game_version()` 只读显式日志、用户 `Zomboid/version.txt`、用户 console/coop 日志头部（≤128 KB）、Steam 安装目录标记与 `appmanifest_108600.acf`（`installdir` 辅助定位、显式版本字段备用、忽略 `buildid`）；每个候选经 `normalize_version_text()` 校验并只接受 40–42 主版本。`autodetect_game_directories()` 附加版本字段；`bootstrap_task` 与“自动探测”后台任务均调用它，主线程只负责填入版本框与提示文字，不弹窗。
-11. 表格自绘委托 `ModTableDelegate.editorEvent()` 固定返回 `False`，勾选/锁定只由 `MainWindow._on_table_clicked` 触发一次；键盘切换由 `ModTableView.keyPressEvent` 提前处理。锁定点击不启动分析，只有随后的“智能排序”读取锁定下标。
+9. **统一状态快照**：`MainWindow._on_save_order_requested` 从当前界面读取启用顺序、禁用项、锁定项、忽略项与目标版本，经 `build_order_snapshot()` 生成 `pz-mod-state/1`（`enabled_mod_ids` / `disabled_mod_ids` / `locked_mod_ids` / `ignored_keys` / `target_version`），通过 `export_task(kind="order_snapshot")` 后台原子写入用户显式选择的 JSON。`apply_order_snapshot()` 做增量合并：按 `mod_id` 大小写不敏感且按出现次数依次占用当前可启用模组；快照启用/禁用项恢复并保持启用顺序；当前未被快照占用的 MOD 记入 `new_mod_ids`（默认未启用、进入 `disabled_uids`，不改变既有顺序）；快照任一列表有但当前没有的 ID 记入 `removed_mod_ids` 跳过；锁定只匹配启用项。旧 `pz-mod-order/1` 可读（无 disabled 列表，其余当前 MOD 视为新 MOD）。`_apply_snapshot_to_current_scan()` 写入运行时状态并调用 `_start_analysis(mode="manual", base_order_uids=..., locked_uids=...)` 后台重校验；`_snapshot_notice()` 产生“检测到 N 个新 MOD，已保留原有排序与启用状态 / 已跳过 N 个已移除或不可用的 MOD”等提示。
+10. **自动持久化与恢复**：`MainWindow` 默认 `auto_state=True`，`default_state_path()` 在冻结版指向 exe 同级、源码指向项目根，文件名 `last_state.json`。`_schedule_auto_state_save()` 在启用/禁用、拖拽、锁定、忽略及分析完成时捕获最新快照，经单飞 `state_autosave` Worker 原子写入并合并待写项（只落最新状态）；关闭时 `_save_state_on_exit()` 取消当前任务、等待并在后台 `state_exit_save` 写最终快照。扫描完成且存在 MOD 时 `_begin_auto_state_load()` 先等待在途 autosave 再启动 `state_autoload`；有状态则按第 9 条增量合并，无状态则建立基线自动保存，读取失败只在状态栏温和提示并保留默认顺序。`--no-auto-state` 关闭、`--state-file PATH` 改路径。
+11. **自动版本探测**：`autodetect_game_version()` 只读显式日志、用户 `Zomboid/version.txt`、用户 console/coop 日志头部（≤128 KB）、Steam 安装目录标记与 `appmanifest_108600.acf`（`installdir` 辅助定位、显式版本字段备用、忽略 `buildid`）；每个候选经 `normalize_version_text()` 校验并只接受 40–42 主版本。`autodetect_game_directories()` 附加版本字段；`bootstrap_task` 与“自动探测”后台任务均调用它，主线程只负责填入版本框与提示文字，不弹窗。
+12. 表格自绘委托 `ModTableDelegate.editorEvent()` 固定返回 `False`，勾选/锁定只由 `MainWindow._on_table_clicked` 触发一次；键盘切换由 `ModTableView.keyPressEvent` 提前处理。锁定点击不启动分析，只有随后的“智能排序”读取锁定下标。
 
 ## 只读边界
 
@@ -50,7 +52,7 @@ QThreadPool (max 4)
 - 文件名 `console.txt` / `coop-console.txt`。
 - `default.txt` 备份目标若以 `Zomboid/mods/default.txt` 结尾（任意盘符/用户目录），`export_default_backup()` 在写盘前直接拒绝，因此不会覆盖 `%userprofile%\Zomboid\mods\default.txt`；游戏目录外的备份目录可正常命名为 `default.txt`。
 - 参考清单 / 存档对比只调用 `Path.read_bytes()` 一次，不写回、不修复文件、不改 mtime；`.ini` 只是只读参考，导出仍默认写 `.txt`（纯 ID 清单/服务端片段）。
-- 排序快照读取同样只读；保存走显式“另存为”、`ensure_safe_destination()` 与原子写，不写路径预设/游戏文件。版本探测只读版本标记/日志头部/manifest，不写任何文件。
+- 状态快照读取同样只读；手动保存走显式“另存为”、`ensure_safe_destination()` 与原子写，不写路径预设/游戏文件。自动 `last_state.json` 只写入程序自身目录（或 `--state-file` 指定处），不在游戏 `Zomboid`/MOD/存档内；`--no-auto-state` 可完全关闭。版本探测只读版本标记/日志头部/manifest，不写任何文件。
 
 `write_text_atomic` 先写同目录 `.<name>.*.tmp`，`flush + fsync` 后 `os.replace`；失败清理临时文件。目标父目录在显式保存后由导出层创建。
 
@@ -58,10 +60,10 @@ QThreadPool (max 4)
 
 - `tests/test_core.py`：规则、扫描、排序、锁定、检查、B42、日志、报告和导出约束，使用 `tempfile` 生成隔离数据。
 - `tests/test_manifest_diff.py`：单机清单三格式顺序严格等于 `SortResult.order`、Worker 文件写出与路径保护、循环/缺前置/阻断 ERROR 的锁定、忽略 ERROR 后放行、JSON 报告/TXT/INI/JSON 列表解析、新增/移除/相对顺序变化、Diff 只读与 Markdown 摘要；`DefaultBackupExportTests` 验证 `default.txt` 标准结构/顺序/maps 来源与去重、Worker 导出/阻断、忽略 ERROR 放行与 `Zomboid/mods/default.txt` 目标保护。
-- `tests/test_order_snapshot.py`：`pz-mod-order/1` schema/字段校验/JSON 往返、大小写不敏感映射、重复 ID 按出现次数映射、缺失 ID 跳过、锁定/忽略恢复、目标版本差异警告、Worker 保存/载入与只读路径保护。
+- `tests/test_order_snapshot.py`：`pz-mod-state/1` schema/字段校验/JSON 往返、legacy `pz-mod-order/1` 兼容、增量合并（新 MOD 默认未启用且保持旧顺序、已移除跳过、显式禁用恢复、新 MOD 进入 disabled）、大小写不敏感映射、重复 ID 按出现次数映射、锁定/忽略恢复、目标版本差异警告、`default_state_path()`、`state_autosave`/`state_autoload` 任务、Worker 保存/载入与只读路径保护。
 - `tests/test_version_detection.py`：console/coop 头部、显式日志优先级、用户 `version.txt`、安装目录 `version.txt`/JSON 标记、appmanifest 的 `installdir` 辅助与 `buildid` 忽略、无关/非法版本跳过、畸形文件不抛错、目录探测附带版本字段。
-- `tests/test_gui.py`：使用 `QT_QPA_PLATFORM=offscreen`；验证线程身份、模型勾选/锁定/MIME 拖放、主窗口完整扫描流程、硬约束停用后的回滚、拖拽后的手动验证与锁定排序、真实卡片按钮忽略链路、日志复制/定位、显式导出落盘、规则对话框校验；`ManifestAndDiffUiTests` 验证单机清单预览/复制/保存与锁定恢复、真实按钮触发、`default.txt` 仅一次另存为与游戏路径拒绝、INI 后台对比、Diff 弹窗 Markdown 复制、参考文件只读与无效排序拦截；`OrderSnapshotAndVersionUiTests` 验证保存排序→重新扫描→载入排序的真实按钮流程（启用/顺序/锁定/忽略恢复）、缺失 MOD 温和跳过提示、CLI `--version` 优先、启动自动版本读取、自动探测更新版本与失败静默提示。
+- `tests/test_gui.py`：使用 `QT_QPA_PLATFORM=offscreen`；验证线程身份、模型勾选/锁定/MIME 拖放、主窗口完整扫描流程、硬约束停用后的回滚、拖拽后的手动验证与锁定排序、真实卡片按钮忽略链路、日志复制/定位、显式导出落盘、规则对话框校验；`ManifestAndDiffUiTests` 验证单机清单预览/复制/保存与锁定恢复、真实按钮触发、`default.txt` 仅一次另存为与游戏路径拒绝、INI 后台对比、Diff 弹窗 Markdown 复制、参考文件只读与无效排序拦截；`OrderSnapshotAndVersionUiTests` 验证“保存状态→重新扫描→载入状态”手动流程（启用/禁用、顺序、锁定、忽略恢复；缺失 MOD 跳过提示）、CLI `--version` 优先、启动自动版本读取、自动探测更新版本与失败静默提示，以及自动持久化端到端流程（初次扫描基线 → 停用/拖拽/锁定/忽略自动保存 → 新增 MOD 重新扫描自动合并并提示 → 删除已禁用 MOD 跳过提示 → 正常退出后新窗口扫描自动恢复）。
 - `tests/test_main_entry.py`：冻结规则同级优先/回退、Qt 参数清理、字体候选选择。
 - `tests/run_regression_checks.py` + `tests/test_regression_checks.py`：四项重点 Mock 回归；结果写入 `docs/regression_results.json`。
-- 当前全量 **97 项**用例（v1.0.0 原有 63 项 + v1.1.0 新增 13 项 + v1.2.0 新增 6 项 + v1.3.0 新增 15 项）；`tests/test_core.py` / `tests/test_gui.py` 还包含锁定失败提示、忽略统计与统一导出阻断、重复 `mod_id` 排名不确定、真实鼠标勾选单触发与锁定提示文案回归。
+- 当前全量 **101 项**用例（v1.0.0 原有 63 项 + v1.1.0 新增 13 项 + v1.2.0 新增 6 项 + v1.3.0 新增 15 项 + v1.4.0 扩展 4 项）；`tests/test_core.py` / `tests/test_gui.py` 还包含锁定失败提示、忽略统计与统一导出阻断、重复 `mod_id` 排名不确定、真实鼠标勾选单触发与锁定提示文案回归。
 - 原生 Windows 截图为人工抓图（非自动化测试依赖）；离屏平台只用于行为测试，不用于视觉验收。

@@ -45,8 +45,10 @@ from core.scanner import ScanResult, autodetect_game_directories, normalize_vers
 from core.reference import ModListDiff
 from core.order_snapshot import (
     OrderSnapshot,
+    STATE_SNAPSHOT_FILENAME,
     apply_order_snapshot,
     build_order_snapshot,
+    default_state_path,
 )
 
 from .widgets.conflict_view import ConflictView
@@ -76,7 +78,9 @@ from .workers import (
     load_preset_task,
     log_parse_task,
     load_order_snapshot_task,
+    load_auto_state_task,
     reanalysis_task,
+    save_auto_state_task,
     scan_task,
 )
 
@@ -111,6 +115,9 @@ class MainWindow(QMainWindow):
         initial_paths: dict[str, str] | None = None,
         auto_scan: bool = False,
         parent: QWidget | None = None,
+        *,
+        auto_state: bool = True,
+        state_path: str | None = None,
     ):
         super().__init__(parent)
         self.setWindowTitle("PZ Mod Manager · 冲突检查与智能加载顺序")
@@ -122,6 +129,12 @@ class MainWindow(QMainWindow):
         self._initial: dict[str, str] = dict(initial_paths or {})
         self._cli_version_pinned = "target_version" in self._initial
         self._auto_scan_on_ready = bool(auto_scan)
+        self._auto_state = bool(auto_state)
+        self._state_path = (
+            Path(state_path).expanduser()
+            if state_path is not None
+            else default_state_path()
+        )
         self._closing = False
 
         self._rules: RulesConfig | None = None
@@ -149,6 +162,11 @@ class MainWindow(QMainWindow):
         self._order_job = ""
         self._pending_order_notice = ""
         self._pending_order_notice_missing = False
+        self._autosave_job = ""
+        self._pending_autosave: dict[str, Any] | None = None
+        self._auto_state_job = ""
+        self._auto_state_pending = False
+        self._auto_load_after_save = False
         self._export_kind_for_job = ""
         self._export_format_for_job = ""
         self._diff_dialog: DiffDialog | None = None
@@ -482,6 +500,7 @@ class MainWindow(QMainWindow):
                 self._preset_job,
                 self._diff_job,
                 self._order_job,
+                self._auto_state_job,
             )
             if job
         ]
@@ -521,7 +540,12 @@ class MainWindow(QMainWindow):
 
     def _update_toolbar_state(self) -> None:
         has_mods = self.mod_model.rowCount() > 0
-        busy = bool(self._scan_job or self._analysis_job or self._order_job)
+        busy = bool(
+            self._scan_job
+            or self._analysis_job
+            or self._order_job
+            or self._auto_state_job
+        )
         for button in (
             self.enable_all_button,
             self.disable_all_button,
@@ -591,6 +615,10 @@ class MainWindow(QMainWindow):
             self._on_diff_finished(job_id, result)
         elif kind == "order_load":
             self._on_order_load_finished(job_id, result)
+        elif kind == "state_autoload":
+            self._on_auto_state_finished(job_id, result)
+        elif kind == "state_autosave":
+            self._on_auto_save_finished(job_id)
 
     @Slot(str, str, str, str)
     def _on_job_failed(self, job_id: str, kind: str, error_type: str, message: str) -> None:
@@ -612,6 +640,10 @@ class MainWindow(QMainWindow):
             self._on_diff_failed(job_id, message)
         elif kind == "order_load":
             self._on_order_load_failed(job_id, message)
+        elif kind == "state_autoload":
+            self._on_auto_state_failed(job_id, message)
+        elif kind == "state_autosave":
+            self._on_auto_save_failed(job_id, message)
 
     @Slot(str, str)
     def _on_job_cancelled(self, job_id: str, kind: str) -> None:
@@ -639,6 +671,12 @@ class MainWindow(QMainWindow):
             self._hide_progress_if_idle()
             self._update_toolbar_state()
             self._set_status("载入排序快照已取消", "info")
+        elif kind == "state_autoload" and job_id == self._auto_state_job:
+            self._auto_state_job = ""
+            self._auto_state_pending = False
+            self._auto_load_after_save = False
+            self._hide_progress_if_idle()
+            self._update_toolbar_state()
 
     # ================================================================== 启动：加载规则与探测
     def _detected_version_fields(self, detected: dict[str, Any]) -> tuple[str, str, str]:
@@ -811,6 +849,11 @@ class MainWindow(QMainWindow):
         if self._analysis_job:
             self.manager.cancel(self._analysis_job)
             self._analysis_job = ""
+        if self._auto_state_job:
+            self.manager.cancel(self._auto_state_job)
+            self._auto_state_job = ""
+        self._auto_state_pending = False
+        self._auto_load_after_save = False
         workshop = self.source_bar.workshop_path()
         local = self.source_bar.local_path()
         function = scan_task(
@@ -892,6 +935,10 @@ class MainWindow(QMainWindow):
                 "填入工坊 108600 和本地 mods 目录，或让工具自动探测。\n"
                 "扫描只读取源目录；排序、忽略与规则编辑都先在内存中预览。"
             )
+        if self._auto_state and count > 0:
+            self._auto_state_pending = True
+            self._auto_load_after_save = False
+            self._begin_auto_state_load()
 
     def _on_scan_failed(self, job_id: str, error_type: str, message: str) -> None:
         if job_id != self._scan_job:
@@ -1079,6 +1126,7 @@ class MainWindow(QMainWindow):
         if notice:
             tone = "error" if not result.sort_result.ok else ("info" if notice_missing else "ok")
             self._set_status(notice + " " + self.status_label.text(), tone)
+        self._schedule_auto_state_save()
 
     def _on_analysis_failed(self, job_id: str, error_type: str, message: str) -> None:
         if job_id != self._analysis_job:
@@ -1167,6 +1215,7 @@ class MainWindow(QMainWindow):
             selected_uid=uid,
             status_text="正在重新排序并检查依赖、文件覆盖与地图重叠…",
         )
+        self._schedule_auto_state_save()
 
     def _on_lock_changed(self, uid: str, locked: bool) -> None:
         mod = self.mod_model.mod_by_uid(uid)
@@ -1196,6 +1245,7 @@ class MainWindow(QMainWindow):
                 f"已解除 {name} 的顺序锁定：当前顺序保持不变；下次“智能排序”起不再固定该位置。",
                 "info",
             )
+        self._schedule_auto_state_save()
 
     def _on_order_changed(self, uids: list[str]) -> None:
         if self._scan_result is None or self._rules is None:
@@ -1207,6 +1257,7 @@ class MainWindow(QMainWindow):
             selected_uid=self._selected_uid,
             status_text="正在验证拖拽后的顺序是否满足全部硬约束…",
         )
+        self._schedule_auto_state_save()
 
     def _on_smart_sort_requested(self) -> None:
         if self._scan_result is None or self._rules is None:
@@ -1277,6 +1328,7 @@ class MainWindow(QMainWindow):
             selected_uid=self._selected_uid,
             status_text="已忽略该诊断组（仅隐藏提示，不解除硬约束），正在刷新…",
         )
+        self._schedule_auto_state_save()
 
     def _on_unignore_requested(self, group_key: str) -> None:
         if group_key not in self._ignored_keys:
@@ -1289,6 +1341,7 @@ class MainWindow(QMainWindow):
             selected_uid=self._selected_uid,
             status_text="已恢复显示该诊断，正在刷新…",
         )
+        self._schedule_auto_state_save()
 
     def _locate_mod_uid(self, uid: str, path: str = "") -> None:
         if self.mod_model.mod_by_uid(uid) is None:
@@ -1573,7 +1626,7 @@ class MainWindow(QMainWindow):
         }
         self._start_aux_export("preset", path, preset)
 
-    # ------------------------------------------------------------------ 排序快照保存 / 载入
+    # ------------------------------------------------------------------ 统一状态快照 / 自动持久化
     def _enabled_mod_ids_in_ui_order(self) -> list[str]:
         if self._scan_result is None:
             return []
@@ -1595,93 +1648,83 @@ class MainWindow(QMainWindow):
             if uid in locked and uid in by_uid and by_uid[uid].mod_id
         ]
 
-    def _on_save_order_requested(self) -> None:
-        if not self._bootstrap_ready or self._rules is None:
-            self._set_status("规则仍在加载，请稍候。", "info")
-            return
+    def _disabled_mod_ids_in_ui_order(self) -> list[str]:
+        if self._scan_result is None:
+            return []
+        by_uid = {mod.uid: mod for mod in self._scan_result.mods}
+        enabled_uids = set(self.mod_model.enabled_uids_in_order())
+        result: list[str] = []
+        for row in range(self.mod_model.rowCount()):
+            uid = self.mod_model.uid_at(row)
+            mod = by_uid.get(uid)
+            if mod is None or not mod.selectable or not mod.mod_id:
+                continue
+            if uid not in enabled_uids:
+                result.append(mod.mod_id)
+        return result
+
+    def _current_state_snapshot(self) -> OrderSnapshot | None:
         if self._scan_result is None or self._analysis is None:
-            self._set_status("请先完成扫描并检查，再保存排序快照。", "info")
-            return
-        if self._scan_job or self._analysis_job or self._order_job:
-            self._set_status("分析任务尚未完成，请等待结束后再保存排序快照。", "info")
-            return
-        if self._export_job:
-            self._set_status("已有导出任务正在进行，请等待其完成后再试。", "info")
-            return
+            return None
         try:
             target_version = normalize_version_text(self.source_bar.target_version())
-        except ValueError as exc:
-            self._show_error("目标版本无效", str(exc))
-            return
-        path = self._ask_save_path(
-            "保存当前排序快照",
-            "pz-mod-order.json",
-            "排序快照 (*.json)",
-            ".json",
-        )
-        if not path:
-            return
+        except ValueError:
+            target_version = self._scan_result.target_version
         try:
-            snapshot = build_order_snapshot(
+            return build_order_snapshot(
                 target_version,
                 self._enabled_mod_ids_in_ui_order(),
                 self._locked_mod_ids_in_ui_order(),
                 self._ignored_keys,
+                disabled_mod_ids=self._disabled_mod_ids_in_ui_order(),
             )
-        except ValueError as exc:
-            self._show_error("无法保存排序快照", str(exc))
-            return
-        self._start_aux_export(
-            "order_snapshot", path, order_snapshot=snapshot.to_dict()
-        )
+        except ValueError:
+            return None
 
-    def _on_load_order_requested(self) -> None:
-        if self._scan_result is None or self._analysis is None or self._rules is None:
-            self._set_status("请先完成扫描并检查，再载入排序快照。", "info")
-            return
-        if self._scan_job or self._analysis_job or self._order_job:
-            self._set_status("分析任务尚未完成，请等待结束后再载入排序快照。", "info")
-            return
-        filename, _selected = QFileDialog.getOpenFileName(
-            self,
-            "载入排序快照",
-            str(Path(self._default_save_start("pz-mod-order.json")).parent),
-            "排序快照 (*.json);;所有文件 (*)",
-        )
-        if not filename:
-            return
-        self._order_job = self.manager.submit(
-            "order_load", load_order_snapshot_task(filename)
-        )
-        self.busy_bar.setValue(2)
-        self.busy_bar.show()
-        self._set_status("正在后台读取排序快照…", "busy")
-        self._update_toolbar_state()
+    @staticmethod
+    def _snapshot_notice(plan: Any, origin: str) -> str:
+        prefix = "已自动恢复上次状态" if origin == "auto" else "已载入状态快照"
+        parts = [
+            f"{prefix}：启用 {len(plan.enabled_uids)}、禁用 {len(plan.disabled_uids)}、"
+            f"锁定 {len(plan.locked_uids)}。"
+        ]
+        if plan.new_mod_ids:
+            names = "、".join(plan.new_mod_ids[:6])
+            if len(plan.new_mod_ids) > 6:
+                names += "…"
+            parts.append(
+                f"检测到 {len(plan.new_mod_ids)} 个新 MOD，已保留原有排序与启用状态"
+                f"（默认未启用）：{names}。"
+            )
+        if plan.removed_mod_ids:
+            names = "、".join(plan.removed_mod_ids[:6])
+            if len(plan.removed_mod_ids) > 6:
+                names += "…"
+            parts.append(
+                f"已跳过 {len(plan.removed_mod_ids)} 个已移除或不可用的 MOD：{names}。"
+            )
+        parts.extend(plan.warnings)
+        return " ".join(parts)
 
-    def _on_order_load_finished(self, job_id: str, result: object) -> None:
-        if job_id != self._order_job:
-            return
-        self._order_job = ""
-        self._hide_progress_if_idle()
-        if not isinstance(result, OrderSnapshot):
-            self._set_status("排序快照任务返回了意外结果。", "error")
-            self._update_toolbar_state()
-            return
+    def _apply_snapshot_to_current_scan(
+        self, snapshot: OrderSnapshot, *, origin: str
+    ) -> bool:
         if self._scan_result is None or self._rules is None:
-            self._set_status("当前没有可用于匹配的扫描结果，请先扫描并检查。", "error")
-            self._update_toolbar_state()
-            return
+            self._set_status("当前没有可用于匹配的扫描结果，请先扫描并检查。", "error" if origin == "manual" else "info")
+            return False
         try:
             current_target = normalize_version_text(self.source_bar.target_version())
         except ValueError:
             current_target = self._scan_result.target_version
         try:
-            plan = apply_order_snapshot(result, self._scan_result.mods, current_target)
+            plan = apply_order_snapshot(snapshot, self._scan_result.mods, current_target)
         except ValueError as exc:
-            self._set_status(f"载入排序快照失败：{exc}", "error")
-            self._update_toolbar_state()
-            self._show_error("载入排序快照失败", str(exc))
-            return
+            if origin == "manual":
+                self._set_status(f"载入状态快照失败：{exc}", "error")
+                self._show_error("载入状态快照失败", str(exc))
+            else:
+                self._set_status(f"未能自动恢复上次状态：{exc}；已按默认顺序继续。", "info")
+            return False
         self._enabled_uids = list(plan.enabled_uids)
         self._locked_uids = list(plan.locked_uids)
         self._ignored_keys = list(plan.ignored_keys)
@@ -1692,27 +1735,224 @@ class MainWindow(QMainWindow):
             else (plan.enabled_uids[0] if plan.enabled_uids else "")
         )
         self._selected_uid = selected
-
-        parts = [
-            f"已载入排序快照：恢复 {len(plan.enabled_uids)} 个启用 MOD、"
-            f"{len(plan.locked_uids)} 个锁定项。"
-        ]
-        if plan.missing_mod_ids:
-            names = "、".join(plan.missing_mod_ids[:6])
-            if len(plan.missing_mod_ids) > 6:
-                names += "…"
-            parts.append(
-                f"已温和跳过当前未安装或不可用的 MOD（{len(plan.missing_mod_ids)}）：{names}。"
-            )
-        parts.extend(plan.warnings)
-        self._pending_order_notice = " ".join(parts)
-        self._pending_order_notice_missing = bool(plan.missing_mod_ids or plan.warnings)
+        self._pending_order_notice = self._snapshot_notice(plan, origin)
+        self._pending_order_notice_missing = bool(
+            plan.new_mod_ids or plan.removed_mod_ids or plan.warnings
+        )
         self._start_analysis(
             mode="manual",
             base_order_uids=list(plan.order_uids),
             selected_uid=selected,
-            status_text="正在按排序快照恢复启用 / 顺序 / 锁定并重新校验硬约束…",
+            status_text=(
+                "正在自动恢复上次状态并重新校验硬约束…"
+                if origin == "auto"
+                else "正在按状态快照恢复启用 / 顺序 / 锁定并重新校验硬约束…"
+            ),
         )
+        return True
+
+    def _begin_auto_state_load(self) -> None:
+        if not self._auto_state or not self._auto_state_pending:
+            return
+        if self._scan_result is None or not self._scan_result.mods:
+            self._auto_state_pending = False
+            return
+        if self._pending_autosave is not None:
+            self._drain_auto_save()
+        if self._autosave_job:
+            self._auto_load_after_save = True
+            return
+        self._auto_state_pending = False
+        self._auto_load_after_save = False
+        self._auto_state_job = self.manager.submit(
+            "state_autoload", load_auto_state_task(str(self._state_path))
+        )
+        self.busy_bar.setValue(2)
+        self.busy_bar.show()
+        self._set_status("扫描完成，正在读取上次状态并增量合并…", "busy")
+        self._update_toolbar_state()
+
+    def _schedule_auto_state_save(self) -> None:
+        if not self._auto_state or self._closing:
+            return
+        if self._auto_state_job or self._auto_state_pending or self._auto_load_after_save:
+            return
+        snapshot = self._current_state_snapshot()
+        if snapshot is None:
+            return
+        self._pending_autosave = snapshot.to_dict()
+        self._drain_auto_save()
+
+    def _drain_auto_save(self) -> None:
+        if self._autosave_job or self._pending_autosave is None:
+            return
+        payload = self._pending_autosave
+        self._pending_autosave = None
+        self._autosave_job = self.manager.submit(
+            "state_autosave", save_auto_state_task(str(self._state_path), payload)
+        )
+
+    def _on_auto_state_finished(self, job_id: str, result: object) -> None:
+        if job_id != self._auto_state_job:
+            return
+        self._auto_state_job = ""
+        self._hide_progress_if_idle()
+        self._update_toolbar_state()
+        if result is None:
+            # 首次运行没有上次状态：为当前默认状态建立基线（仅当扫描到 MOD）。
+            if self._auto_state and self._scan_result is not None and self._scan_result.mods:
+                self._schedule_auto_state_save()
+            return
+        if not isinstance(result, OrderSnapshot):
+            self._set_status("上次状态返回意外结果，已按默认顺序继续。", "info")
+            return
+        self._apply_snapshot_to_current_scan(result, origin="auto")
+
+    def _on_auto_state_failed(self, job_id: str, message: str) -> None:
+        if job_id != self._auto_state_job:
+            return
+        self._auto_state_job = ""
+        self._auto_state_pending = False
+        self._auto_load_after_save = False
+        self._hide_progress_if_idle()
+        self._update_toolbar_state()
+        if not self._closing:
+            self._set_status(
+                "扫描完成；未能自动恢复上次状态：" + message + "；已按默认顺序继续。",
+                "info",
+            )
+
+    def _on_auto_save_finished(self, job_id: str) -> None:
+        if job_id != self._autosave_job:
+            return
+        self._autosave_job = ""
+        if self._pending_autosave is not None:
+            self._drain_auto_save()
+            return
+        if self._auto_load_after_save:
+            self._auto_load_after_save = False
+            if self._auto_state_pending:
+                self._begin_auto_state_load()
+
+    def _on_auto_save_failed(self, job_id: str, message: str) -> None:
+        if job_id != self._autosave_job:
+            return
+        self._autosave_job = ""
+        self._pending_autosave = None
+        if self._auto_load_after_save:
+            self._auto_load_after_save = False
+            if self._auto_state_pending:
+                self._begin_auto_state_load()
+        if not self._closing:
+            self._set_status("自动保存状态失败：" + message, "info")
+
+    def _save_state_on_exit(self) -> None:
+        if not self._auto_state:
+            return
+        if self._auto_state_job or self._auto_state_pending or self._auto_load_after_save:
+            return
+        snapshot = self._current_state_snapshot()
+        if snapshot is None:
+            return
+        for job in (
+            self._bootstrap_job,
+            self._scan_job,
+            self._analysis_job,
+            self._log_job,
+            self._export_job,
+            self._detect_job,
+            self._preset_job,
+            self._diff_job,
+            self._order_job,
+            self._auto_state_job,
+            self._autosave_job,
+        ):
+            if job:
+                self.manager.cancel(job)
+        self._autosave_job = ""
+        self._pending_autosave = None
+        self.manager.pool.waitForDone(1000)
+        self.manager.submit(
+            "state_exit_save",
+            save_auto_state_task(str(self._state_path), snapshot.to_dict()),
+        )
+        self.manager.pool.waitForDone(1500)
+
+    def _on_save_order_requested(self) -> None:
+        if not self._bootstrap_ready or self._rules is None:
+            self._set_status("规则仍在加载，请稍候。", "info")
+            return
+        if self._scan_result is None or self._analysis is None:
+            self._set_status("请先完成扫描并检查，再保存状态快照。", "info")
+            return
+        if self._scan_job or self._analysis_job or self._order_job or self._auto_state_job:
+            self._set_status("分析任务尚未完成，请等待结束后再保存状态快照。", "info")
+            return
+        if self._export_job:
+            self._set_status("已有导出任务正在进行，请等待其完成后再试。", "info")
+            return
+        try:
+            target_version = normalize_version_text(self.source_bar.target_version())
+        except ValueError as exc:
+            self._show_error("目标版本无效", str(exc))
+            return
+        path = self._ask_save_path(
+            "保存当前 MOD 状态快照",
+            STATE_SNAPSHOT_FILENAME,
+            "MOD 状态快照 (*.json)",
+            ".json",
+        )
+        if not path:
+            return
+        try:
+            snapshot = build_order_snapshot(
+                target_version,
+                self._enabled_mod_ids_in_ui_order(),
+                self._locked_mod_ids_in_ui_order(),
+                self._ignored_keys,
+                disabled_mod_ids=self._disabled_mod_ids_in_ui_order(),
+            )
+        except ValueError as exc:
+            self._show_error("无法保存状态快照", str(exc))
+            return
+        self._start_aux_export(
+            "order_snapshot", path, order_snapshot=snapshot.to_dict()
+        )
+
+    def _on_load_order_requested(self) -> None:
+        if self._scan_result is None or self._analysis is None or self._rules is None:
+            self._set_status("请先完成扫描并检查，再载入状态快照。", "info")
+            return
+        if self._scan_job or self._analysis_job or self._order_job or self._auto_state_job:
+            self._set_status("分析任务尚未完成，请等待结束后再载入状态快照。", "info")
+            return
+        filename, _selected = QFileDialog.getOpenFileName(
+            self,
+            "载入状态快照",
+            str(Path(self._default_save_start(STATE_SNAPSHOT_FILENAME)).parent),
+            "MOD 状态快照 (*.json);;所有文件 (*)",
+        )
+        if not filename:
+            return
+        self._order_job = self.manager.submit(
+            "order_load", load_order_snapshot_task(filename)
+        )
+        self.busy_bar.setValue(2)
+        self.busy_bar.show()
+        self._set_status("正在后台读取状态快照…", "busy")
+        self._update_toolbar_state()
+
+    def _on_order_load_finished(self, job_id: str, result: object) -> None:
+        if job_id != self._order_job:
+            return
+        self._order_job = ""
+        self._hide_progress_if_idle()
+        if not isinstance(result, OrderSnapshot):
+            self._set_status("状态快照任务返回了意外结果。", "error")
+            self._update_toolbar_state()
+            return
+        self._apply_snapshot_to_current_scan(result, origin="manual")
+        self._update_toolbar_state()
 
     def _on_order_load_failed(self, job_id: str, message: str) -> None:
         if job_id != self._order_job:
@@ -1722,8 +1962,8 @@ class MainWindow(QMainWindow):
         self._pending_order_notice_missing = False
         self._hide_progress_if_idle()
         self._update_toolbar_state()
-        self._set_status(f"载入排序快照失败：{message}", "error")
-        self._show_error("载入排序快照失败", message)
+        self._set_status(f"载入状态快照失败：{message}", "error")
+        self._show_error("载入状态快照失败", message)
 
     def _start_aux_export(
         self,
@@ -1951,13 +2191,13 @@ class MainWindow(QMainWindow):
             "preset": "路径预设",
             "manifest": "单机纯 ID 清单",
             "default_backup": "default.txt 备份副本",
-            "order_snapshot": "排序快照",
+            "order_snapshot": "MOD 状态快照",
         }
         label = labels.get(kind, "导出文件")
         if kind == "order_snapshot":
             message = (
-                f"已保存排序快照：\n{path}\n"
-                "包含目标版本、当前启用顺序、锁定项与忽略项；"
+                f"已保存 MOD 状态快照：\n{path}\n"
+                "包含目标版本、启用/禁用、当前顺序、锁定项与忽略项；"
                 "不会修改游戏 MOD、存档或路径预设。"
             )
             if self._analysis is not None and not self._analysis.sort_result.ok:
@@ -2105,6 +2345,7 @@ class MainWindow(QMainWindow):
         self._position_export_drawer()
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._save_state_on_exit()
         self._closing = True
         for job in (
             self._bootstrap_job,

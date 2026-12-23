@@ -104,25 +104,26 @@ class SourceBar(QFrame):
         self.preset_button.setMenu(preset_menu)
         controls.addWidget(self.preset_button)
 
-        self.save_order_button = QPushButton("保存排序")
+        self.save_order_button = QPushButton("保存状态")
         self.save_order_button.setObjectName("ghostButton")
         self.save_order_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.save_order_button.setEnabled(False)
         self.save_order_button.setToolTip(
-            "把当前启用顺序、锁定项、忽略项与目标版本另存为排序快照 pz-mod-order.json；\n"
-            "只写入你显式选择的位置，不修改游戏 MOD、存档或路径预设。"
+            "把当前启用/禁用、顺序、锁定项、忽略项与目标版本另存为状态快照 pz-mod-state.json；\n"
+            "只写入你显式选择的位置，不修改游戏 MOD、存档或路径预设。\n"
+            "程序还会把当前状态自动保存为同级 last_state.json（可用 --no-auto-state 关闭）。"
         )
         self.save_order_button.clicked.connect(
             lambda _checked=False: self.saveOrderRequested.emit()
         )
         controls.addWidget(self.save_order_button)
-        self.load_order_button = QPushButton("载入排序")
+        self.load_order_button = QPushButton("载入状态")
         self.load_order_button.setObjectName("ghostButton")
         self.load_order_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.load_order_button.setEnabled(False)
         self.load_order_button.setToolTip(
-            "打开排序快照 JSON，按 mod_id 大小写不敏感匹配当前扫描结果；\n"
-            "恢复启用/顺序/锁定状态并后台重新校验硬约束。未安装的模组会温和跳过。"
+            "打开 MOD 状态快照，按 mod_id 大小写不敏感合并到当前扫描结果；\n"
+            "恢复启用/禁用、顺序与锁定状态并后台重新校验硬约束。新 MOD 默认未启用，已移除的温和跳过。"
         )
         self.load_order_button.clicked.connect(
             lambda _checked=False: self.loadOrderRequested.emit()

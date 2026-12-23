@@ -516,6 +516,49 @@ def load_order_snapshot_task(
     return run
 
 
+def load_auto_state_task(
+    path: str,
+) -> Callable[[Callable[[str, float], None], Callable[[], bool]], OrderSnapshot | None]:
+    """后台只读读取自动状态文件；不存在返回 None（不是错误）。"""
+
+    def run(
+        progress: Callable[[str, float], None], cancel: Callable[[], bool]
+    ) -> OrderSnapshot | None:
+        if cancel():
+            raise OperationCancelled()
+        state_path = Path(path).expanduser()
+        if not state_path.is_file():
+            return None
+        progress("正在读取上次状态并增量合并…", 0.25)
+        snapshot = load_order_snapshot_file(state_path)
+        if cancel():
+            raise OperationCancelled()
+        progress("上次状态读取完成", 1.0)
+        return snapshot
+
+    return run
+
+
+def save_auto_state_task(
+    path: str,
+    snapshot: dict[str, Any],
+) -> Callable[[Callable[[str, float], None], Callable[[], bool]], OrderSnapshot]:
+    """后台自动保存当前状态到程序自有的 last_state.json（不经用户对话框）。"""
+
+    def run(
+        progress: Callable[[str, float], None], cancel: Callable[[], bool]
+    ) -> OrderSnapshot:
+        if cancel():
+            raise OperationCancelled()
+        state_snapshot = order_snapshot_from_dict(snapshot)
+        progress("正在自动保存状态…", 0.35)
+        export_order_snapshot_file(path, state_snapshot)
+        progress("状态已自动保存", 1.0)
+        return state_snapshot
+
+    return run
+
+
 def load_preset_task(
     path: str,
 ) -> Callable[[Callable[[str, float], None], Callable[[], bool]], dict[str, str]]:

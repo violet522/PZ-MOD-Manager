@@ -14,3 +14,6 @@ build/_zip_verify/
 debug.log
 *.tmp
 pzmm_*/
+
+# 程序自动保存的本机状态（不进入仓库或发布包）
+last_state.json

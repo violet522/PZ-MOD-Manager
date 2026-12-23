@@ -120,6 +120,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", default=None, help="目标游戏版本，例如 42.13.1 或 41.78.16")
     parser.add_argument("--log-path", help="console.txt / coop-console.txt 文件或其目录")
     parser.add_argument(
+        "--no-auto-state",
+        action="store_true",
+        help="不自动读取/保存 last_state.json（仍可通过“保存状态/载入状态”手动管理快照）",
+    )
+    parser.add_argument(
+        "--state-file",
+        default=None,
+        help="自动状态快照路径（默认：程序同级的 last_state.json）",
+    )
+    parser.add_argument(
         "--auto-scan",
         action="store_true",
         help="启动并加载规则后自动开始只读扫描（未提供路径时使用自动探测）",
@@ -199,6 +209,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         rules_path=str(rules_path),
         initial_paths=initial,
         auto_scan=bool(args.auto_scan),
+        auto_state=not args.no_auto_state,
+        state_path=args.state_file,
     )
     window.show()
     return int(app.exec())

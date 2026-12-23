@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -97,7 +98,8 @@ class GuiFixture(unittest.TestCase):
                 "local": str(base / "local" / "mods"),
                 "target_version": "42.13.1",
                 "log_path": str(self.issues / "logs") if log_path is None else log_path,
-            }
+            },
+            auto_state=False,
         )
         window._ui_errors = []  # type: ignore[attr-defined]
         window._show_error = lambda title, message: window._ui_errors.append((title, message))  # type: ignore[attr-defined]
@@ -1043,7 +1045,7 @@ class OrderSnapshotAndVersionUiTests(GuiFixture):
         if target_version is not None:
             initial["target_version"] = target_version
         with patch("ui.workers.autodetect_game_directories", return_value=detected):
-            window = MainWindow(initial_paths=initial)
+            window = MainWindow(initial_paths=initial, auto_state=False)
             window._ui_errors = []  # type: ignore[attr-defined]
             window._show_error = lambda title, message: window._ui_errors.append((title, message))  # type: ignore[attr-defined]
             window.show()
@@ -1056,6 +1058,61 @@ class OrderSnapshotAndVersionUiTests(GuiFixture):
             )
         _settle(self.app, 80)
         return window
+
+    def _make_persistent_window(
+        self, base: Path, state_path: Path
+    ) -> MainWindow:
+        window = MainWindow(
+            initial_paths={
+                "workshop": str(base / "workshop" / "108600"),
+                "local": str(base / "local" / "mods"),
+                "target_version": "42.13.1",
+                "log_path": "",
+            },
+            auto_state=True,
+            state_path=str(state_path),
+        )
+        window._ui_errors = []  # type: ignore[attr-defined]
+        window._show_error = lambda title, message: window._ui_errors.append((title, message))  # type: ignore[attr-defined]
+        window.show()
+        self.assertTrue(
+            _wait_until(
+                self.app,
+                lambda: window._bootstrap_ready and not window._bootstrap_job,
+                6.0,
+            )
+        )
+        _settle(self.app, 80)
+        return window
+
+    def _wait_state_idle(
+        self, window: MainWindow, state_path: Path | None = None, timeout: float = 20.0
+    ) -> None:
+        ok = _wait_until(
+            self.app,
+            lambda: not window._scan_job
+            and not window._analysis_job
+            and not window._order_job
+            and not window._auto_state_job
+            and not window._autosave_job
+            and window._pending_autosave is None
+            and window._analysis is not None
+            and (state_path is None or state_path.is_file()),
+            timeout,
+        )
+        self.assertTrue(ok, window.status_label.text())
+        _settle(self.app, 160)
+
+    def _wait_autosave(self, window: MainWindow, timeout: float = 10.0) -> None:
+        ok = _wait_until(
+            self.app,
+            lambda: not window._autosave_job
+            and window._pending_autosave is None
+            and not window._auto_state_job,
+            timeout,
+        )
+        self.assertTrue(ok, window.status_label.text())
+        _settle(self.app, 100)
 
     def test_save_load_order_snapshot_restores_enabled_order_locks_and_ignored(self) -> None:
         window = self.make_window("valid")
@@ -1115,14 +1172,15 @@ class OrderSnapshotAndVersionUiTests(GuiFixture):
         self.assertEqual(
             saved,
             {
-                "schema": "pz-mod-order/1",
+                "schema": "pz-mod-state/1",
                 "target_version": "42.13.1",
                 "enabled_mod_ids": expected_order,
+                "disabled_mod_ids": ["ChineseWeapons"],
                 "locked_mod_ids": ["ChineseAlt", "MapExpansion"],
                 "ignored_keys": ["demo-ignored-key"],
             },
         )
-        self.assertIn("排序快照", window.status_label.text())
+        self.assertIn("状态快照", window.status_label.text())
         self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
 
         # 重新扫描：恢复默认启用集合/自动顺序，并清空锁定与忽略。
@@ -1160,8 +1218,9 @@ class OrderSnapshotAndVersionUiTests(GuiFixture):
         self.assertFalse(model.is_locked(by_id["CoreFramework"].uid))
         self.assertEqual(window._ignored_keys, ["demo-ignored-key"])
         self.assertEqual(window._analysis.ignored_keys, ["demo-ignored-key"])
-        self.assertIn("已载入排序快照：恢复 5 个启用 MOD、2 个锁定项", window.status_label.text())
-        self.assertNotIn("温和跳过", window.status_label.text())
+        self.assertIn("已载入状态快照：启用 5、禁用 1、锁定 2", window.status_label.text())
+        self.assertNotIn("已跳过", window.status_label.text())
+        self.assertNotIn("新 MOD", window.status_label.text())
         self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
         self.assertTrue(window.source_bar.save_order_button.isEnabled())
         self.assertTrue(window.source_bar.load_order_button.isEnabled())
@@ -1174,7 +1233,7 @@ class OrderSnapshotAndVersionUiTests(GuiFixture):
         snapshots.mkdir(exist_ok=True)
         snapshot_path = snapshots / "with-missing.json"
         snapshot = {
-            "schema": "pz-mod-order/1",
+            "schema": "pz-mod-state/1",
             "target_version": "42.13.1",
             # 大小写混合/小写用于验证大小写不敏感匹配；LegacyRemovedMod 不存在。
             "enabled_mod_ids": [
@@ -1186,6 +1245,7 @@ class OrderSnapshotAndVersionUiTests(GuiFixture):
                 "chinesealt",
                 "chineseweapons",
             ],
+            "disabled_mod_ids": [],
             "locked_mod_ids": ["weaponpack", "LegacyRemovedMod", "chinesealt"],
             "ignored_keys": [],
         }
@@ -1220,8 +1280,8 @@ class OrderSnapshotAndVersionUiTests(GuiFixture):
             set(window._locked_uids),
             {by_id["WeaponPack"].uid, by_id["ChineseAlt"].uid},
         )
-        self.assertIn("已温和跳过当前未安装或不可用的 MOD（1）：LegacyRemovedMod", window.status_label.text())
-        self.assertIn("已载入排序快照：恢复 6 个启用 MOD、2 个锁定项", window.status_label.text())
+        self.assertIn("已跳过 1 个已移除或不可用的 MOD：LegacyRemovedMod", window.status_label.text())
+        self.assertIn("已载入状态快照：启用 6、禁用 0、锁定 2", window.status_label.text())
         self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
         self.assertEqual(window.status_dot.property("tone"), "info")
         window.close()
@@ -1252,6 +1312,156 @@ class OrderSnapshotAndVersionUiTests(GuiFixture):
         self.assertNotIn("自动识别版本 41.78.16", pinned.source_bar.version_hint.text())
         self.assertEqual(pinned._ui_errors, [])  # type: ignore[attr-defined]
         pinned.close()
+
+    def test_auto_state_persists_and_incrementally_merges_new_and_removed_mods(self) -> None:
+        case_root = self.tmp / "auto_state_case"
+        base = case_root / "sample" / "valid"
+        shutil.copytree(self.sample / "valid", base)
+        state_path = case_root / "state" / "last_state.json"
+        window = self._make_persistent_window(base, state_path)
+        try:
+            window.source_bar.scan_button.click()
+            self._wait_state_idle(window, state_path)
+            first_state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(first_state["schema"], "pz-mod-state/1")
+            self.assertEqual(
+                first_state["enabled_mod_ids"],
+                [
+                    "CoreFramework",
+                    "WeaponPack",
+                    "MechanicsTweaks",
+                    "MapExpansion",
+                    "ChineseAlt",
+                    "ChineseWeapons",
+                ],
+            )
+            self.assertEqual(first_state["disabled_mod_ids"], [])
+            self.assertEqual(first_state["locked_mod_ids"], [])
+            self.assertEqual(window.source_bar.save_order_button.text(), "保存状态")
+            self.assertEqual(window.source_bar.load_order_button.text(), "载入状态")
+
+            model = window.mod_model
+            by_id = {mod.mod_id: mod for mod in window._scan_result.mods}
+            weapons = by_id["ChineseWeapons"]
+            model.setData(
+                model.index(model.row_of_uid(weapons.uid), COL_ENABLED),
+                Qt.CheckState.Unchecked,
+                Qt.ItemDataRole.CheckStateRole,
+            )
+            self.wait_analysis(window)
+            self._wait_autosave(window)
+            disabled_state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertNotIn("ChineseWeapons", disabled_state["enabled_mod_ids"])
+            self.assertEqual(disabled_state["disabled_mod_ids"], ["ChineseWeapons"])
+
+            # 把 ChineseAlt 拖到 MapExpansion 前并锁定；手动忽略 key 一并持久化。
+            cn_uid = by_id["ChineseAlt"].uid
+            mime = model.mimeData([model.index(model.row_of_uid(cn_uid), COL_MOD)])
+            self.assertIsNotNone(mime)
+            self.assertTrue(
+                model.dropMimeData(
+                    mime, Qt.DropAction.MoveAction, 3, 0, QModelIndex()
+                )
+            )
+            self.wait_analysis(window)
+            expected_order = [
+                "CoreFramework",
+                "WeaponPack",
+                "MechanicsTweaks",
+                "ChineseAlt",
+                "MapExpansion",
+            ]
+            self.assertEqual(window._analysis.sort_result.order, expected_order)
+            window._ignored_keys = ["auto-ignore-key"]
+            model.toggle_lock(cn_uid)
+            self._wait_autosave(window)
+            locked_state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(locked_state["enabled_mod_ids"], expected_order)
+            self.assertEqual(locked_state["disabled_mod_ids"], ["ChineseWeapons"])
+            self.assertEqual(locked_state["locked_mod_ids"], ["ChineseAlt"])
+            self.assertEqual(locked_state["ignored_keys"], ["auto-ignore-key"])
+
+            # 新增一个本地 MOD：重新扫描后旧状态自动套用，新 MOD 默认未启用、旧顺序不变。
+            new_root = base / "local" / "mods" / "NewArrival"
+            (new_root / "media" / "lua" / "shared").mkdir(parents=True)
+            (new_root / "mod.info").write_text(
+                "name=New Arrival\nid=NewArrival\nversion=1.0.3\n", encoding="utf-8"
+            )
+            (new_root / "media" / "lua" / "shared" / "NewArrival.lua").write_text(
+                "-- new arrival\n", encoding="utf-8"
+            )
+            window.source_bar.scan_button.click()
+            self._wait_state_idle(window, state_path)
+            self.assertIn("已自动恢复上次状态：启用 5、禁用 2、锁定 1", window.status_label.text())
+            self.assertIn("检测到 1 个新 MOD，已保留原有排序与启用状态", window.status_label.text())
+            self.assertIn("NewArrival", window.status_label.text())
+            self.assertEqual(window._analysis.sort_result.ok, True)
+            self.assertEqual(window._analysis.sort_result.order, expected_order)
+            by_id = {mod.mod_id: mod for mod in window._scan_result.mods}
+            new_uid = by_id["NewArrival"].uid
+            self.assertFalse(model.is_enabled(new_uid))
+            self.assertFalse(model.is_locked(new_uid))
+            self.assertFalse(model.is_enabled(by_id["ChineseWeapons"].uid))
+            self.assertEqual(model.enabled_uids_in_order(), [by_id[mid].uid for mid in expected_order])
+            self.assertEqual(window._locked_uids, [cn_uid])
+            self.assertEqual(window._ignored_keys, ["auto-ignore-key"])
+            self.assertEqual(window._analysis.ignored_keys, ["auto-ignore-key"])
+            self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
+            merged_state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(merged_state["enabled_mod_ids"], expected_order)
+            self.assertEqual(
+                set(merged_state["disabled_mod_ids"]), {"ChineseWeapons", "NewArrival"}
+            )
+            self.assertEqual(merged_state["locked_mod_ids"], ["ChineseAlt"])
+            self.assertEqual(merged_state["ignored_keys"], ["auto-ignore-key"])
+
+            # 删除已禁用的 ChineseWeapons：重新扫描时温和跳过，不破坏排序/锁定。
+            weapons_root = Path(weapons.mod_root)
+            self.assertTrue(weapons_root.is_dir())
+            shutil.rmtree(weapons_root)
+            window.source_bar.scan_button.click()
+            self._wait_state_idle(window, state_path)
+            self.assertIn("已自动恢复上次状态：启用 5、禁用 1、锁定 1", window.status_label.text())
+            self.assertIn("已跳过 1 个已移除或不可用的 MOD：ChineseWeapons", window.status_label.text())
+            self.assertNotIn("新 MOD", window.status_label.text())
+            self.assertEqual(window._analysis.sort_result.ok, True)
+            self.assertEqual(window._analysis.sort_result.order, expected_order)
+            self.assertEqual(window._locked_uids, [cn_uid])
+            self.assertFalse(model.is_enabled(by_id["NewArrival"].uid))
+            self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
+            removed_state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(removed_state["enabled_mod_ids"], expected_order)
+            self.assertEqual(removed_state["disabled_mod_ids"], ["NewArrival"])
+            self.assertEqual(removed_state["locked_mod_ids"], ["ChineseAlt"])
+            self.assertEqual(removed_state["ignored_keys"], ["auto-ignore-key"])
+        finally:
+            window.close()
+
+        # 正常退出后再开一个窗口：扫描完成自动恢复 last_state.json，状态保持一致。
+        reopened = self._make_persistent_window(base, state_path)
+        try:
+            self.assertTrue(state_path.is_file())
+            reopened.source_bar.scan_button.click()
+            self._wait_state_idle(reopened, state_path)
+            self.assertIn("已自动恢复上次状态：启用 5、禁用 1、锁定 1", reopened.status_label.text())
+            self.assertNotIn("新 MOD", reopened.status_label.text())
+            self.assertNotIn("已跳过", reopened.status_label.text())
+            reopened_by_id = {mod.mod_id: mod for mod in reopened._scan_result.mods}
+            self.assertEqual(
+                reopened._analysis.sort_result.order,
+                expected_order,
+            )
+            self.assertEqual(
+                reopened.mod_model.enabled_uids_in_order(),
+                [reopened_by_id[mid].uid for mid in expected_order],
+            )
+            self.assertFalse(reopened.mod_model.is_enabled(reopened_by_id["NewArrival"].uid))
+            self.assertEqual(reopened._locked_uids, [reopened_by_id["ChineseAlt"].uid])
+            self.assertEqual(reopened._ignored_keys, ["auto-ignore-key"])
+            self.assertEqual(reopened._analysis.ignored_keys, ["auto-ignore-key"])
+            self.assertEqual(reopened._ui_errors, [])  # type: ignore[attr-defined]
+        finally:
+            reopened.close()
 
     def test_auto_detect_button_fills_version_and_failure_hint_is_silent(self) -> None:
         base = self.sample / "valid"
