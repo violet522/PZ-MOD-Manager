@@ -1,19 +1,31 @@
-"""右侧导出抽屉：服务端配置预览、显式保存、报告与规则文件导出。"""
+"""右侧导出抽屉：服务端配置、单机纯 ID 清单、报告/规则导出与参考清单 Diff 入口。"""
 
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QFont
-from PySide6.QtGui import QTextOption
+from PySide6.QtGui import QFont, QTextOption
 from PySide6.QtWidgets import (
+    QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
+)
+
+from core.exporter import (
+    SINGLEPLAYER_MANIFEST_FORMATS,
+    SINGLEPLAYER_MANIFEST_LABELS,
+)
+
+
+_MANIFEST_BASE_HINT = (
+    "按当前加载顺序（先加载的在前）输出已启用 MOD 的纯 mod_id，不含 Mods= 前缀。"
+    "校验口径与服务端片段一致；锁定条件不满足时不可导出。"
 )
 
 
@@ -24,6 +36,10 @@ class ExportDrawer(QFrame):
     exportMarkdownRequested = Signal()
     exportJsonRequested = Signal()
     saveRulesRequested = Signal()
+    manifestFormatChanged = Signal(str)
+    copyManifestRequested = Signal(str)
+    saveManifestRequested = Signal(str)
+    compareReferenceRequested = Signal()
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -31,12 +47,27 @@ class ExportDrawer(QFrame):
         self.setMinimumWidth(374)
         self.setMaximumWidth(398)
         self._available = False
+        self._manifest_texts: dict[str, str] = {}
+        self._manifest_available = False
+        self._manifest_reason = "尚未扫描。"
         self._build_ui()
 
     def _build_ui(self) -> None:
-        layout = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self.scroll = QScrollArea()
+        self.scroll.setObjectName("exportScroll")
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.content = QWidget()
+        self.content.setObjectName("exportScrollContent")
+        layout = QVBoxLayout(self.content)
         layout.setContentsMargins(20, 18, 20, 16)
-        layout.setSpacing(12)
+        layout.setSpacing(10)
+        self.scroll.setWidget(self.content)
+        outer.addWidget(self.scroll)
 
         header = QHBoxLayout()
         title_box = QVBoxLayout()
@@ -91,6 +122,7 @@ class ExportDrawer(QFrame):
             label.setWordWrap(True)
             return label
 
+        # ---------------------------------------------------------- 服务端片段
         layout.addWidget(section_title("服务端配置片段"))
         layout.addWidget(hint("只生成两行，粘贴到服务端配置；不会修改或覆盖任何 .ini。"))
         self.config_view = QPlainTextEdit()
@@ -98,7 +130,7 @@ class ExportDrawer(QFrame):
         self.config_view.setReadOnly(True)
         self.config_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         self.config_view.setWordWrapMode(QTextOption.WrapMode.WrapAnywhere)
-        self.config_view.setFixedHeight(112)
+        self.config_view.setFixedHeight(102)
         font = QFont("Consolas")
         font.setPointSize(10)
         self.config_view.setFont(font)
@@ -124,8 +156,70 @@ class ExportDrawer(QFrame):
         divider.setFixedHeight(1)
         layout.addWidget(divider)
 
-        layout.addWidget(section_title("报告与规则"))
-        layout.addWidget(hint("Markdown 便于阅读；JSON 保留完整堆栈、文件哈希与约束详情。"))
+        # ---------------------------------------------------------- 单机纯 ID 清单
+        layout.addWidget(section_title("单机纯 ID 清单"))
+        self.manifest_hint = QLabel(_MANIFEST_BASE_HINT)
+        self.manifest_hint.setObjectName("manifestHint")
+        self.manifest_hint.setWordWrap(True)
+        layout.addWidget(self.manifest_hint)
+        format_row = QHBoxLayout()
+        format_row.setSpacing(8)
+        format_label = QLabel("格式")
+        format_label.setObjectName("fieldLabel")
+        format_row.addWidget(format_label)
+        self.manifest_format_combo = QComboBox()
+        self.manifest_format_combo.setObjectName("manifestFormatCombo")
+        for manifest_format in SINGLEPLAYER_MANIFEST_FORMATS:
+            self.manifest_format_combo.addItem(
+                SINGLEPLAYER_MANIFEST_LABELS[manifest_format], manifest_format
+            )
+        self.manifest_format_combo.setToolTip(
+            "换行：每行一个 mod_id；分号/逗号：纯 ID 单行列表。"
+            "也可直接复制预览文本；复制不会写入任何文件。"
+        )
+        self.manifest_format_combo.currentIndexChanged.connect(self._on_manifest_format_changed)
+        format_row.addWidget(self.manifest_format_combo, 1)
+        layout.addLayout(format_row)
+        self.manifest_view = QPlainTextEdit()
+        self.manifest_view.setObjectName("manifestView")
+        self.manifest_view.setReadOnly(True)
+        self.manifest_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.manifest_view.setWordWrapMode(QTextOption.WrapMode.WrapAnywhere)
+        self.manifest_view.setFixedHeight(86)
+        manifest_font = QFont("Consolas")
+        manifest_font.setPointSize(9)
+        self.manifest_view.setFont(manifest_font)
+        self.manifest_view.setPlaceholderText("扫描并满足导出条件后显示纯 mod_id 清单预览")
+        layout.addWidget(self.manifest_view)
+        manifest_buttons = QHBoxLayout()
+        manifest_buttons.setSpacing(8)
+        self.copy_manifest_button = QPushButton("复制纯 ID 清单")
+        self.copy_manifest_button.setObjectName("ghostButton")
+        self.copy_manifest_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.copy_manifest_button.clicked.connect(
+            lambda _checked=False: self.copyManifestRequested.emit(self.manifest_format())
+        )
+        manifest_buttons.addWidget(self.copy_manifest_button)
+        self.save_manifest_button = QPushButton("保存为 .txt…")
+        self.save_manifest_button.setObjectName("ghostButton")
+        self.save_manifest_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.save_manifest_button.clicked.connect(
+            lambda _checked=False: self.saveManifestRequested.emit(self.manifest_format())
+        )
+        manifest_buttons.addWidget(self.save_manifest_button)
+        layout.addLayout(manifest_buttons)
+
+        divider2 = QFrame()
+        divider2.setObjectName("drawerDivider")
+        divider2.setFrameShape(QFrame.Shape.HLine)
+        divider2.setFixedHeight(1)
+        layout.addWidget(divider2)
+
+        # ---------------------------------------------------------- 报告 / 规则 / Diff
+        layout.addWidget(section_title("报告、规则与现有清单对比"))
+        layout.addWidget(
+            hint("Markdown 便于阅读；JSON 保留完整堆栈、哈希与约束。对比仅只读参考文件，不会写回。")
+        )
         grid = QGridLayout()
         grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(8)
@@ -145,6 +239,15 @@ class ExportDrawer(QFrame):
         self.rules_button.setToolTip("把当前内存中的分层优先级与手动覆盖显式写出；不会自动写盘")
         self.rules_button.clicked.connect(lambda _checked=False: self.saveRulesRequested.emit())
         grid.addWidget(self.rules_button, 1, 0, 1, 2)
+        self.diff_button = QPushButton("对比现有清单 / 存档…")
+        self.diff_button.setObjectName("diffButton")
+        self.diff_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.diff_button.setToolTip(
+            "选择 pz-mod-report.json、纯 ID 清单 .txt 或只读 .ini，后台解析后对比生效顺序；"
+            "不会修改参考文件或存档。仅在当前排序可导出时可用。"
+        )
+        self.diff_button.clicked.connect(lambda _checked=False: self.compareReferenceRequested.emit())
+        grid.addWidget(self.diff_button, 2, 0, 1, 2)
         layout.addLayout(grid)
 
         self.saved_label = QLabel("")
@@ -165,17 +268,20 @@ class ExportDrawer(QFrame):
         safety_text = QLabel(
             "不写入 MOD 根目录、console.txt、coop-console.txt 或 .ini。"
             "排序、忽略与规则编辑仅保存在内存，直到你在这里显式保存。"
+            "参考清单 / 存档对比只读，不会写回原文件。"
         )
         safety_text.setObjectName("safetyText")
         safety_text.setWordWrap(True)
         safety_layout.addWidget(safety_title)
         safety_layout.addWidget(safety_text)
         layout.addWidget(safety)
-        footer = QLabel("PZ Mod Manager 1.0.0  ·  PySide6")
+        footer = QLabel("PZ Mod Manager 1.1.0  ·  PySide6")
         footer.setObjectName("drawerFooter")
         footer.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(footer)
+        self.set_manifest_previews({}, False, "扫描并满足导出条件后显示纯 ID 清单预览。")
 
+    # ------------------------------------------------------------------ 服务端配置预览
     def set_preview(
         self,
         config_text: str,
@@ -218,6 +324,66 @@ class ExportDrawer(QFrame):
             self.config_view.setProperty("blocked", False)
         self._repolish(self.config_view)
 
+    # ------------------------------------------------------------------ 单机纯 ID 清单预览
+    def manifest_format(self) -> str:
+        value = self.manifest_format_combo.currentData()
+        return str(value) if value else "newline"
+
+    def set_manifest_format(self, manifest_format: str) -> None:
+        index = self.manifest_format_combo.findData(manifest_format)
+        if index >= 0:
+            self.manifest_format_combo.setCurrentIndex(index)
+
+    def _on_manifest_format_changed(self, *_args: object) -> None:
+        self._update_manifest_view()
+        self.manifestFormatChanged.emit(self.manifest_format())
+
+    def set_manifest_previews(
+        self,
+        texts: dict[str, str],
+        available: bool,
+        reason: str,
+    ) -> None:
+        self._manifest_texts = dict(texts)
+        self._manifest_available = bool(available)
+        self._manifest_reason = reason or "当前排序或诊断未通过导出校验。"
+        self._update_manifest_view()
+
+    def _update_manifest_view(self) -> None:
+        available = self._manifest_available
+        self.copy_manifest_button.setEnabled(available)
+        self.save_manifest_button.setEnabled(available)
+        self.diff_button.setEnabled(available)
+        if available:
+            text = self._manifest_texts.get(self.manifest_format(), "")
+            self.manifest_view.setPlainText(text)
+            self.manifest_view.setPlaceholderText("当前没有已启用的 MOD，单机清单为空。")
+            self.manifest_view.setProperty("blocked", False)
+            self.manifest_hint.setText(_MANIFEST_BASE_HINT)
+            self.manifest_hint.setProperty("blocked", False)
+            self.manifest_hint.setToolTip("")
+            self.diff_button.setToolTip(
+                "选择 pz-mod-report.json、纯 ID 清单 .txt 或只读 .ini，后台解析后对比生效顺序；"
+                "不会修改参考文件或存档。"
+            )
+        else:
+            self.manifest_view.setPlainText("// 单机清单已锁定：" + self._manifest_reason)
+            self.manifest_view.setPlaceholderText("扫描并满足导出条件后显示纯 mod_id 清单预览")
+            self.manifest_view.setProperty("blocked", True)
+            self.manifest_hint.setText("单机清单已锁定：" + self._manifest_reason)
+            self.manifest_hint.setProperty("blocked", True)
+            self.manifest_hint.setToolTip(_MANIFEST_BASE_HINT)
+            self.diff_button.setToolTip("当前排序/诊断未通过导出校验，无法确定正式启用顺序。")
+        self._repolish(self.manifest_view)
+        self._repolish(self.manifest_hint)
+
+    def is_manifest_available(self) -> bool:
+        return self._manifest_available
+
+    def manifest_text_for_current_format(self) -> str:
+        return self._manifest_texts.get(self.manifest_format(), "")
+
+    # ------------------------------------------------------------------ 状态与样式
     def _set_status_state(self, state: str) -> None:
         self.status_card.setProperty("state", state)
         self.status_dot.setProperty("state", state)

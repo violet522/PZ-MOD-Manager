@@ -1023,4 +1023,149 @@ QLabel#dialogFooterNote {
     color: #8998A4;
     font-size: 8.2pt;
 }
+
+/* --------------------------------------------------------------- 导出抽屉新增：单机清单 / Diff */
+QScrollArea#exportScroll {
+    background: transparent;
+    border: none;
+}
+QWidget#exportScrollContent {
+    background: transparent;
+}
+QComboBox#manifestFormatCombo {
+    padding: 5px 22px 5px 9px;
+    font-size: 9pt;
+}
+QPlainTextEdit#manifestView {
+    background: #F7FAFB;
+    color: #203946;
+    border: 1px solid #D8E4E9;
+    border-radius: 9px;
+    padding: 8px 10px;
+    font-family: "Consolas", "Microsoft YaHei UI", monospace;
+    font-size: 9pt;
+    selection-background-color: #277681;
+    selection-color: #FFFFFF;
+}
+QPlainTextEdit#manifestView[blocked="true"] {
+    color: #995158;
+    background: #FDF4F4;
+    border-color: #F0D7D9;
+}
+QLabel#manifestHint {
+    color: #81909D;
+    font-size: 8.1pt;
+}
+QLabel#manifestHint[blocked="true"] {
+    color: #A34A50;
+}
+QPushButton#diffButton {
+    background: #F3F8FA;
+    border: 1px solid #BCD4DD;
+    border-radius: 8px;
+    padding: 7px 12px;
+    color: #1E5562;
+    font-size: 9.1pt;
+    font-weight: 600;
+}
+QPushButton#diffButton:hover {
+    background: #E5F2F5;
+    border-color: #7EAFBD;
+}
+QPushButton#diffButton:disabled {
+    background: #F5F7F8;
+    border-color: #E1E8EC;
+    color: #9CAAB5;
+}
+
+QDialog#diffDialog {
+    background: #F4F7F8;
+}
+QFrame#diffStatusCard {
+    background: #F1F7F9;
+    border: 1px solid #DCE9ED;
+    border-radius: 11px;
+}
+QFrame#diffStatusCard[state="ok"] {
+    background: #EEF8F3;
+    border-color: #D4EBDD;
+}
+QFrame#diffStatusCard[state="changed"] {
+    background: #FFF8EA;
+    border-color: #F0E0BE;
+}
+QLabel#diffStatusDot {
+    border-radius: 17px;
+    font-size: 14pt;
+    font-weight: 700;
+    color: #2E8068;
+    background: #DDF2E7;
+}
+QLabel#diffStatusDot[state="changed"] {
+    color: #96641A;
+    background: #FBE9C9;
+}
+QLabel#diffStatusTitle {
+    color: #263D4B;
+    font-size: 11pt;
+    font-weight: 700;
+}
+QLabel#diffStatusSummary {
+    color: #627787;
+    font-size: 8.8pt;
+}
+QScrollArea#diffScroll {
+    background: #FFFFFF;
+    border: 1px solid #DCE6EB;
+    border-radius: 11px;
+}
+QWidget#diffScrollContent {
+    background: #FFFFFF;
+}
+QLabel#diffAddedItem {
+    color: #1D5F4D;
+    background: #EEF8F3;
+    border: 1px solid #D6EBDD;
+    border-radius: 7px;
+    padding: 6px 10px;
+    font-family: "Consolas", "Microsoft YaHei UI", monospace;
+    font-size: 9pt;
+}
+QLabel#diffRemovedItem {
+    color: #96454B;
+    background: #FCF1F1;
+    border: 1px solid #F0D9DB;
+    border-radius: 7px;
+    padding: 6px 10px;
+    font-family: "Consolas", "Microsoft YaHei UI", monospace;
+    font-size: 9pt;
+}
+QLabel#diffEmptyLine {
+    color: #8B9AA6;
+    font-size: 8.8pt;
+    padding: 3px 2px 5px 2px;
+}
+QFrame#diffChangeRow {
+    background: #F8FAFB;
+    border: 1px solid #E1E9ED;
+    border-radius: 8px;
+}
+QLabel#diffChangeId {
+    color: #274450;
+    font-family: "Consolas", "Microsoft YaHei UI", monospace;
+    font-size: 9.1pt;
+    font-weight: 700;
+}
+QLabel#diffChangeDetail {
+    color: #6D808E;
+    font-size: 8.4pt;
+}
+QLabel#diffNotes {
+    color: #7B8D9A;
+    background: #F3F7F8;
+    border: 1px solid #E2EAEE;
+    border-radius: 8px;
+    padding: 7px 9px;
+    font-size: 8.2pt;
+}
 """

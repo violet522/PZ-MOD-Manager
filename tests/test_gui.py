@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -23,10 +24,12 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
 from core.models import ISSUE_INCOMPATIBLE, LogParseResult, load_rules
+from core.reference import render_diff_markdown
 from core.scanner import scan_mods
 from core.sorter import sort_mods
 from tests.generate_mock_mods import generate_mock_data
 from ui.main_window import MainWindow
+from ui.widgets.diff_dialog import DiffDialog
 from ui.widgets.mod_table import (
     COL_ENABLED,
     COL_LOCK,
@@ -728,6 +731,202 @@ class MainWindowWorkflowTests(GuiFixture):
         self.assertEqual(window.source_bar.target_version(), "41.78.16")
         self.assertEqual(Path(window.log_view.log_path()), (self.issues / "logs").resolve())
         self.assertIn("路径预设已载入", window.status_label.text())
+        window.close()
+
+
+class ManifestAndDiffUiTests(GuiFixture):
+    def test_manifest_drawer_preview_copy_and_save_three_formats(self) -> None:
+        window = self.make_window("valid")
+        self.scan_window(window)
+        self.assertTrue(window._analysis.manifest_available)
+        window._toggle_export_drawer()
+        _settle(self.app, 180)
+        drawer = window.export_drawer
+        expected = window._analysis.sort_result.order
+        self.assertTrue(drawer.is_manifest_available())
+        self.assertTrue(drawer.copy_manifest_button.isEnabled())
+        self.assertTrue(drawer.save_manifest_button.isEnabled())
+        self.assertTrue(drawer.diff_button.isEnabled())
+        self.assertEqual(drawer.manifest_format(), "newline")
+        self.assertEqual(drawer.manifest_view.toPlainText().splitlines(), expected)
+
+        # 换行格式剪贴板复制：不写任何文件。
+        QApplication.clipboard().setText("sentinel")
+        drawer.copy_manifest_button.click()
+        _settle(self.app, 80)
+        self.assertEqual(QApplication.clipboard().text(), "\n".join(expected))
+        self.assertIn("已复制单机纯 ID 清单（换行", drawer.saved_label.text())
+        self.assertIn("没有写入任何文件", window.status_label.text())
+        self.assertIn("共 6 个 MOD", window.status_label.text())
+
+        out_dir = self.tmp / "ui_manifest_exports"
+        out_dir.mkdir(exist_ok=True)
+        # 分号格式：通过真实按钮触发保存，检查文件内容与格式提示。
+        drawer.set_manifest_format("semicolon")
+        _settle(self.app, 80)
+        self.assertEqual(drawer.manifest_view.toPlainText(), ";".join(expected))
+        semicolon_path = out_dir / "manifest-semicolon.txt"
+        window._ask_save_path = lambda *_args: str(semicolon_path)
+        drawer.save_manifest_button.click()
+        self.assertTrue(_wait_until(self.app, lambda: not window._export_job, 12.0))
+        _settle(self.app, 100)
+        self.assertEqual(semicolon_path.read_text(encoding="utf-8"), ";".join(expected) + "\n")
+        self.assertIn("单机纯 ID 清单（分号分隔（;））", drawer.saved_label.text())
+        self.assertIn(str(semicolon_path), drawer.saved_label.text())
+        self.assertIn("以 ; 连接", drawer.saved_label.text())
+        self.assertIn("已显式保存单机纯 ID 清单（分号分隔（;））", window.status_label.text())
+
+        # 逗号格式剪贴板复制。
+        drawer.set_manifest_format("comma")
+        _settle(self.app, 80)
+        self.assertEqual(drawer.manifest_view.toPlainText(), ",".join(expected))
+        drawer.copy_manifest_button.click()
+        _settle(self.app, 80)
+        self.assertEqual(QApplication.clipboard().text(), ",".join(expected))
+        self.assertIn("逗号分隔（,）", drawer.saved_label.text())
+
+        # 换行格式显式保存；内容不含 Mods= 前缀，顺序与 SortResult.order 一致。
+        drawer.set_manifest_format("newline")
+        _settle(self.app, 80)
+        newline_path = out_dir / "manifest-newline.txt"
+        window._ask_save_path = lambda *_args: str(newline_path)
+        drawer.save_manifest_button.click()
+        self.assertTrue(_wait_until(self.app, lambda: not window._export_job, 12.0))
+        _settle(self.app, 100)
+        newline_text = newline_path.read_text(encoding="utf-8")
+        self.assertEqual(newline_text.splitlines(), expected)
+        self.assertNotIn("Mods=", newline_text)
+        self.assertNotIn("WorkshopItems=", newline_text)
+        self.assertIn("每行一个 mod_id", drawer.saved_label.text())
+        self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
+        window.close()
+
+    def test_manifest_controls_lock_when_order_becomes_invalid_and_unlock_when_fixed(self) -> None:
+        window = self.make_window("valid")
+        self.scan_window(window)
+        window._toggle_export_drawer()
+        _settle(self.app, 150)
+        drawer = window.export_drawer
+        core = next(mod for mod in window._scan_result.mods if mod.mod_id == "CoreFramework")
+        row = window.mod_model.row_of_uid(core.uid)
+        window.mod_model.setData(
+            window.mod_model.index(row, COL_ENABLED),
+            Qt.CheckState.Unchecked,
+            Qt.ItemDataRole.CheckStateRole,
+        )
+        self.wait_analysis(window)
+        self.assertFalse(window._analysis.manifest_available)
+        self.assertFalse(drawer.is_manifest_available())
+        self.assertFalse(drawer.copy_manifest_button.isEnabled())
+        self.assertFalse(drawer.save_manifest_button.isEnabled())
+        self.assertFalse(drawer.diff_button.isEnabled())
+        self.assertIn("单机清单已锁定", drawer.manifest_view.toPlainText())
+        self.assertIn("单机清单已锁定", drawer.manifest_hint.text())
+        self.assertIn("CoreFramework", drawer.manifest_hint.text())
+        QApplication.clipboard().setText("unchanged-sentinel")
+        window._copy_manifest("newline")
+        self.assertEqual(QApplication.clipboard().text(), "unchanged-sentinel")
+        self.assertIn("当前没有可复制的有效单机纯 ID 清单", window.status_label.text())
+        # 恢复前置后，清单预览与复制/保存/Diff 控件随分析结果一起恢复。
+        row = window.mod_model.row_of_uid(core.uid)
+        window.mod_model.setData(
+            window.mod_model.index(row, COL_ENABLED),
+            Qt.CheckState.Checked,
+            Qt.ItemDataRole.CheckStateRole,
+        )
+        self.wait_analysis(window)
+        self.assertTrue(window._analysis.manifest_available)
+        self.assertTrue(drawer.is_manifest_available())
+        self.assertTrue(drawer.copy_manifest_button.isEnabled())
+        self.assertTrue(drawer.save_manifest_button.isEnabled())
+        self.assertTrue(drawer.diff_button.isEnabled())
+        self.assertEqual(
+            drawer.manifest_view.toPlainText().splitlines(),
+            window._analysis.sort_result.order,
+        )
+        window.close()
+
+    def test_compare_reference_ini_runs_in_worker_and_dialog_copies_markdown(self) -> None:
+        window = self.make_window("valid")
+        self.scan_window(window)
+        window._toggle_export_drawer()
+        _settle(self.app, 150)
+        ref_dir = self.tmp / "ui_diff_reference"
+        ref_dir.mkdir(exist_ok=True)
+        reference = ref_dir / "server-save.ini"
+        reference.write_bytes(
+            (
+                "\ufeff[Server]\r\n"
+                "Mods=CoreFramework;MapExpansion;WeaponPack;MechanicsTweaks;ChineseWeapons;LegacyOld;\r\n"
+                "WorkshopItems=9000000001;9000000002;9000000003\r\n"
+            ).encode("utf-8")
+        )
+        before_bytes = reference.read_bytes()
+        before_mtime = reference.stat().st_mtime_ns
+        with patch(
+            "ui.main_window.QFileDialog.getOpenFileName",
+            return_value=(str(reference), "参考清单 (*.ini)"),
+        ):
+            window.export_drawer.diff_button.click()
+        self.assertTrue(window._diff_job)
+        self.assertTrue(_wait_until(self.app, lambda: not window._diff_job, 12.0))
+        _settle(self.app, 180)
+        # 参考文件严格只读。
+        self.assertEqual(reference.read_bytes(), before_bytes)
+        self.assertEqual(reference.stat().st_mtime_ns, before_mtime)
+        dialog = window._diff_dialog
+        self.assertIsInstance(dialog, DiffDialog)
+        self.assertTrue(dialog.isVisible())
+        result = dialog.diff
+        self.assertEqual(result.added, ["ChineseAlt"])
+        self.assertEqual(result.removed, ["LegacyOld"])
+        self.assertEqual(
+            [change.mod_id for change in result.order_changed],
+            ["WeaponPack", "MechanicsTweaks", "MapExpansion"],
+        )
+        self.assertEqual(result.reference.format, "ini-mods")
+        self.assertEqual(dialog.status_title.text(), "发现差异")
+        self.assertIn("新增 1 个", dialog.status_summary.text())
+        self.assertIn("缺失 / 移除 1 个", dialog.status_summary.text())
+        self.assertIn("顺序变化 3 个", dialog.status_summary.text())
+        self.assertIn("新增 1 · 缺失/移除 1 · 顺序变化 3", window.status_label.text())
+        self.assertIn("只读", window.status_label.text())
+
+        expected_markdown = render_diff_markdown(result)
+        QApplication.clipboard().setText("sentinel")
+        dialog.copy_button.click()
+        _settle(self.app, 80)
+        self.assertEqual(QApplication.clipboard().text(), expected_markdown)
+        self.assertEqual(dialog.markdown, expected_markdown)
+        self.assertIn("## 新增 MOD（当前有、参考没有，1）", expected_markdown)
+        self.assertIn("- `ChineseAlt`", expected_markdown)
+        self.assertIn("## 缺失 / 移除 MOD（参考有、当前没有，1）", expected_markdown)
+        self.assertIn("- `LegacyOld`", expected_markdown)
+        self.assertIn("`MapExpansion`：共同项相对位次 参考 #2 → 当前 #4", expected_markdown)
+        self.assertEqual(dialog.copy_button.text(), "已复制 Markdown 摘要")
+        self.assertIn("已复制清单对比 Markdown 摘要到剪贴板", window.status_label.text())
+        dialog.close()
+        _settle(self.app, 50)
+        self.assertFalse(dialog.isVisible())
+        self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
+        window.close()
+
+    def test_compare_reference_is_blocked_while_order_is_invalid(self) -> None:
+        window = self.make_window("issues")
+        self.scan_window(window)
+        window._toggle_export_drawer()
+        _settle(self.app, 150)
+        self.assertFalse(window.export_drawer.diff_button.isEnabled())
+        with patch(
+            "ui.main_window.QFileDialog.getOpenFileName",
+            side_effect=AssertionError("blocked compare must not open file dialog"),
+        ):
+            window._on_compare_reference_requested()
+        self.assertFalse(window._diff_job)
+        self.assertTrue(window._ui_errors)  # type: ignore[attr-defined]
+        self.assertEqual(window._ui_errors[-1][0], "暂时无法对比参考清单")  # type: ignore[attr-defined]
+        self.assertIn("当前排序或诊断未通过导出校验", window.status_label.text())
+        self.assertIn("请先处理", window._ui_errors[-1][1])  # type: ignore[attr-defined]
         window.close()
 
 

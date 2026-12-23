@@ -24,9 +24,15 @@ from .scanner import normalize_version_text
 
 
 TOOL_NAME = "PZ Mod Manager"
-TOOL_VERSION = "1.0.0"
+TOOL_VERSION = "1.1.0"
 REPORT_SCHEMA = "pz-mod-manager-report/1"
 PRESET_SCHEMA = "pz-mod-manager-preset/1"
+SINGLEPLAYER_MANIFEST_FORMATS = ("newline", "semicolon", "comma")
+SINGLEPLAYER_MANIFEST_LABELS = {
+    "newline": "换行（每行一个 mod_id）",
+    "semicolon": "分号分隔（;）",
+    "comma": "逗号分隔（,）",
+}
 
 
 def collect_protected_roots(
@@ -45,14 +51,13 @@ def collect_protected_roots(
     return list(dict.fromkeys(roots))
 
 
-def server_export_blockers(
+def order_export_blockers(
     sort_result: SortResult,
     check_result: CheckResult,
-    config_text: str = "",
 ) -> list[str]:
-    """服务端片段导出的唯一阻断口径。
+    """任何“可执行加载顺序”导出的共同阻断口径（服务端片段、单机纯 ID 清单）。
 
-    界面抽屉、背景分析、导出 Worker 与报告构建都必须调用本函数：阻断只来自
+    阻断只来自
     （1）``SortResult.ok == False`` 的硬约束/重复 ID，（2）``CheckResult.error_count``
     统计的未忽略 ERROR。被忽略条目不再计入 error_count，因此“忽略错误”可放行由它
     引起的阻断；但硬约束失败与重复 ID 不因忽略而恢复可导出。
@@ -73,7 +78,17 @@ def server_export_blockers(
             f"仍有 {active_errors} 个未忽略的错误级诊断；请在“冲突诊断”中处理，"
             "或明确忽略后再导出"
         )
-    if sort_result.ok and active_errors == 0 and not str(config_text).strip():
+    return blockers
+
+
+def server_export_blockers(
+    sort_result: SortResult,
+    check_result: CheckResult,
+    config_text: str = "",
+) -> list[str]:
+    """服务端片段导出的阻断口径 = 顺序阻断 + 是否已生成片段文本。"""
+    blockers = order_export_blockers(sort_result, check_result)
+    if not blockers and not str(config_text).strip():
         blockers.append("尚未生成服务端配置片段")
     return blockers
 
@@ -86,16 +101,14 @@ def server_export_ready(
     return not server_export_blockers(sort_result, check_result, config_text)
 
 
-def render_server_config(mods: Sequence[ModInfo], order: Sequence[str]) -> str:
-    """仅生成两行片段，绝不读取或重写完整 server .ini。"""
+def _mods_in_order(mods: Sequence[ModInfo], order: Sequence[str]) -> list[ModInfo]:
+    """按已校验顺序返回 ModInfo；重复/未知 ID 统一报 ExportError。"""
     by_id: dict[str, ModInfo] = {}
     for mod in mods:
         if mod.mod_id:
             by_id.setdefault(mod.mod_id, mod)
     seen: set[str] = set()
-    mod_ids: list[str] = []
-    workshop_ids: list[str] = []
-    seen_workshop: set[str] = set()
+    entries: list[ModInfo] = []
     for mod_id in order:
         if mod_id in seen:
             raise ExportError(f"加载顺序包含重复的模组 ID：{mod_id}")
@@ -103,11 +116,51 @@ def render_server_config(mods: Sequence[ModInfo], order: Sequence[str]) -> str:
         mod = by_id.get(mod_id)
         if mod is None:
             raise ExportError(f"加载顺序引用了未知的模组 ID：{mod_id}")
+        entries.append(mod)
+    return entries
+
+
+def render_server_config(mods: Sequence[ModInfo], order: Sequence[str]) -> str:
+    """仅生成两行片段，绝不读取或重写完整 server .ini。"""
+    entries = _mods_in_order(mods, order)
+    mod_ids: list[str] = []
+    workshop_ids: list[str] = []
+    seen_workshop: set[str] = set()
+    for mod in entries:
         mod_ids.append(mod.mod_id)
         if mod.workshop_id and mod.workshop_id not in seen_workshop:
             seen_workshop.add(mod.workshop_id)
             workshop_ids.append(mod.workshop_id)
     return "Mods=" + ";".join(mod_ids) + "\nWorkshopItems=" + ";".join(workshop_ids) + "\n"
+
+
+def render_singleplayer_manifest(
+    mods: Sequence[ModInfo],
+    order: Sequence[str],
+    manifest_format: str = "newline",
+) -> str:
+    """按当前加载顺序（先加载的在前）输出纯 mod_id 单机清单。
+
+    返回文本不含用于写盘的结尾换行；``export_singleplayer_manifest`` 写非空文件时
+    统一补一个结尾换行。``order`` 必须与 ``SortResult.order`` 一致且不含未知/重复 ID。
+    """
+    if manifest_format not in SINGLEPLAYER_MANIFEST_FORMATS:
+        raise ExportError(
+            f"未知的单机清单格式：{manifest_format!r}（支持 newline / semicolon / comma）"
+        )
+    mod_ids = [mod.mod_id for mod in _mods_in_order(mods, order)]
+    if manifest_format == "newline":
+        for mod_id in mod_ids:
+            if "\n" in mod_id or "\r" in mod_id:
+                raise ExportError(f"mod_id 含换行符，无法生成换行清单：{mod_id!r}")
+        return "\n".join(mod_ids)
+    delimiter = ";" if manifest_format == "semicolon" else ","
+    for mod_id in mod_ids:
+        if delimiter in mod_id or "\n" in mod_id or "\r" in mod_id:
+            raise ExportError(
+                f"mod_id 含分隔符 {delimiter!r} 或换行符，无法生成 {manifest_format} 清单：{mod_id!r}"
+            )
+    return delimiter.join(mod_ids)
 
 
 def _iso_now() -> str:
@@ -536,6 +589,19 @@ def export_server_config(
     _validate_server_config_text(config_text)
     path = ensure_safe_destination(destination, protected_roots)
     return str(write_text_atomic(path, config_text if config_text.endswith("\n") else config_text + "\n"))
+
+
+def export_singleplayer_manifest(
+    destination: str | os.PathLike[str],
+    manifest_text: str,
+    protected_roots: Iterable[str | os.PathLike[str]] = (),
+) -> str:
+    """显式保存纯 ID 清单为 .txt；与其它导出共用只读保护与原子写入。"""
+    path = ensure_safe_destination(destination, protected_roots)
+    text = str(manifest_text)
+    if text and not text.endswith("\n"):
+        text += "\n"
+    return str(write_text_atomic(path, text))
 
 
 def export_markdown_report(

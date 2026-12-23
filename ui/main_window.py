@@ -29,7 +29,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.exporter import server_export_blockers
+from core.exporter import (
+    SINGLEPLAYER_MANIFEST_LABELS,
+    order_export_blockers,
+    server_export_blockers,
+)
 from core.models import (
     SEVERITY_ORDER,
     CheckResult,
@@ -38,8 +42,10 @@ from core.models import (
     SortResult,
 )
 from core.scanner import ScanResult, autodetect_game_directories, normalize_version_text
+from core.reference import ModListDiff
 
 from .widgets.conflict_view import ConflictView
+from .widgets.diff_dialog import DiffDialog
 from .widgets.export_drawer import ExportDrawer
 from .widgets.log_view import LogView
 from .widgets.mod_detail import ModDetailPanel
@@ -60,6 +66,7 @@ from .workers import (
     TaskManager,
     bootstrap_task,
     default_enabled_uids,
+    diff_task,
     export_task,
     load_preset_task,
     log_parse_task,
@@ -131,7 +138,10 @@ class MainWindow(QMainWindow):
         self._export_job = ""
         self._detect_job = ""
         self._preset_job = ""
+        self._diff_job = ""
         self._export_kind_for_job = ""
+        self._export_format_for_job = ""
+        self._diff_dialog: DiffDialog | None = None
 
         self.setStyleSheet(APP_STYLESHEET)
         self._build_ui()
@@ -411,6 +421,13 @@ class MainWindow(QMainWindow):
         self.export_drawer.exportMarkdownRequested.connect(lambda: self._request_export("markdown"))
         self.export_drawer.exportJsonRequested.connect(lambda: self._request_export("json"))
         self.export_drawer.saveRulesRequested.connect(self._on_save_rules_requested)
+        self.export_drawer.copyManifestRequested.connect(self._copy_manifest)
+        self.export_drawer.saveManifestRequested.connect(
+            lambda manifest_format: self._request_export("manifest", manifest_format)
+        )
+        self.export_drawer.compareReferenceRequested.connect(
+            self._on_compare_reference_requested
+        )
         self.rules_button.clicked.connect(self._open_rules_dialog)
         self.export_button.clicked.connect(self._toggle_export_drawer)
 
@@ -448,6 +465,7 @@ class MainWindow(QMainWindow):
                 self._export_job,
                 self._detect_job,
                 self._preset_job,
+                self._diff_job,
             )
             if job
         ]
@@ -546,6 +564,8 @@ class MainWindow(QMainWindow):
             self._on_detect_finished(job_id, result)
         elif kind == "preset_load":
             self._on_preset_finished(job_id, result)
+        elif kind == "diff":
+            self._on_diff_finished(job_id, result)
 
     @Slot(str, str, str, str)
     def _on_job_failed(self, job_id: str, kind: str, error_type: str, message: str) -> None:
@@ -563,6 +583,8 @@ class MainWindow(QMainWindow):
             self._on_aux_failed(job_id, "自动探测失败", message)
         elif kind == "preset_load":
             self._on_aux_failed(job_id, "载入路径预设失败", message)
+        elif kind == "diff":
+            self._on_diff_failed(job_id, message)
 
     @Slot(str, str)
     def _on_job_cancelled(self, job_id: str, kind: str) -> None:
@@ -579,6 +601,9 @@ class MainWindow(QMainWindow):
         elif kind == "logs" and job_id == self._log_job:
             self._log_job = ""
             self.log_view.set_busy(False)
+            self._hide_progress_if_idle()
+        elif kind == "diff" and job_id == self._diff_job:
+            self._diff_job = ""
             self._hide_progress_if_idle()
 
     # ================================================================== 启动：加载规则与探测
@@ -854,6 +879,7 @@ class MainWindow(QMainWindow):
         analysis = self._analysis
         if analysis is None or self._scan_result is None:
             self.export_drawer.set_preview("", False, "", enabled_count=0, has_mods=False)
+            self.export_drawer.set_manifest_previews({}, False, "尚未扫描。")
             return
         sort_result = analysis.sort_result
         blockers = server_export_blockers(
@@ -868,6 +894,17 @@ class MainWindow(QMainWindow):
             reason,
             enabled_count=len(self._enabled_uids),
             has_mods=len(self._scan_result.mods) > 0,
+        )
+        manifest_blockers = order_export_blockers(
+            sort_result, analysis.check_result
+        )
+        manifest_reason = "；".join(manifest_blockers[:2])
+        if len(manifest_blockers) > 2:
+            manifest_reason += f"；等共 {len(manifest_blockers)} 项"
+        self.export_drawer.set_manifest_previews(
+            analysis.manifest_texts,
+            not manifest_blockers,
+            manifest_reason or "当前排序或诊断未通过导出校验。",
         )
 
     def _restore_committed_after_failure(self) -> None:
@@ -1424,6 +1461,7 @@ class MainWindow(QMainWindow):
             preset=preset,
         )
         self._export_kind_for_job = kind
+        self._export_format_for_job = ""
         self._export_job = self.manager.submit("export", export_task(request))
         self.busy_bar.setValue(2)
         self.busy_bar.show()
@@ -1469,6 +1507,32 @@ class MainWindow(QMainWindow):
         self.export_drawer.show_saved("已复制 Mods= / WorkshopItems= 片段到剪贴板。")
         self._set_status("已复制服务端配置片段到剪贴板（没有写入任何文件）。", "ok")
 
+    def _copy_manifest(self, manifest_format: str) -> None:
+        analysis = self._analysis
+        if (
+            analysis is None
+            or not analysis.manifest_available
+            or manifest_format not in SINGLEPLAYER_MANIFEST_LABELS
+        ):
+            self._set_status("当前没有可复制的有效单机纯 ID 清单。", "info")
+            return
+        text = analysis.manifest_texts.get(manifest_format, "")
+        QApplication.clipboard().setText(text)
+        label = SINGLEPLAYER_MANIFEST_LABELS.get(manifest_format, manifest_format)
+        if not text:
+            count = 0
+        elif manifest_format == "newline":
+            count = len([line for line in text.splitlines() if line.strip()])
+        else:
+            count = len(text.split(";" if manifest_format == "semicolon" else ","))
+        self.export_drawer.show_saved(
+            f"已复制单机纯 ID 清单（{label}）到剪贴板。\n未写入任何文件。"
+        )
+        self._set_status(
+            f"已复制单机纯 ID 清单（{label}）到剪贴板，共 {count} 个 MOD；没有写入任何文件。",
+            "ok",
+        )
+
     def _default_save_start(self, filename: str) -> str:
         try:
             from PySide6.QtCore import QStandardPaths
@@ -1489,7 +1553,7 @@ class MainWindow(QMainWindow):
             path = Path(str(path) + suffix)
         return str(path)
 
-    def _request_export(self, kind: str) -> None:
+    def _request_export(self, kind: str, manifest_format: str = "newline") -> None:
         if self._scan_result is None or self._analysis is None or self._rules is None:
             self._set_status("请先完成扫描并等待分析结束。", "info")
             return
@@ -1499,13 +1563,29 @@ class MainWindow(QMainWindow):
         if self._export_job:
             self._set_status("已有导出任务正在进行，请等待其完成后再试。", "info")
             return
-        if kind in ("server", "markdown", "json") and not self.export_drawer.isVisible():
+        if kind in ("server", "markdown", "json", "manifest") and not self.export_drawer.isVisible():
             self._toggle_export_drawer()
+        if kind == "manifest" and manifest_format not in SINGLEPLAYER_MANIFEST_LABELS:
+            self._set_status(f"未知的单机清单格式：{manifest_format}", "error")
+            return
         specs = {
             "server": ("保存服务端配置片段（显式保存，仅 .txt）", "server-settings-snippet.txt", "服务端配置片段 (*.txt)", ".txt"),
             "markdown": ("导出 Markdown 诊断报告", "pz-mod-report.md", "Markdown 报告 (*.md)", ".md"),
             "json": ("导出 JSON 诊断报告", "pz-mod-report.json", "JSON 报告 (*.json)", ".json"),
         }
+        if kind == "manifest":
+            manifest_names = {
+                "newline": "singleplayer-mods-newline.txt",
+                "semicolon": "singleplayer-mods-semicolon.txt",
+                "comma": "singleplayer-mods-comma.txt",
+            }
+            manifest_label = SINGLEPLAYER_MANIFEST_LABELS[manifest_format]
+            specs["manifest"] = (
+                f"保存单机纯 ID 清单（{manifest_label}）",
+                manifest_names[manifest_format],
+                "纯 ID 清单 (*.txt)",
+                ".txt",
+            )
         title, default_name, file_filter, suffix = specs[kind]
         path = self._ask_save_path(title, default_name, file_filter, suffix)
         if not path:
@@ -1522,8 +1602,10 @@ class MainWindow(QMainWindow):
             order_uids=self.mod_model.enabled_uids_in_order(),
             ignored_keys=list(self._ignored_keys),
             log_result=self._log_result,
+            manifest_format=manifest_format,
         )
         self._export_kind_for_job = kind
+        self._export_format_for_job = manifest_format if kind == "manifest" else ""
         self._export_job = self.manager.submit("export", export_task(request))
         self.busy_bar.setValue(2)
         self.busy_bar.show()
@@ -1546,6 +1628,8 @@ class MainWindow(QMainWindow):
         self._export_job = ""
         kind = self._export_kind_for_job
         self._export_kind_for_job = ""
+        manifest_format = self._export_format_for_job
+        self._export_format_for_job = ""
         self._hide_progress_if_idle()
         path = getattr(result, "path", "")
         labels = {
@@ -1554,9 +1638,22 @@ class MainWindow(QMainWindow):
             "json": "JSON 诊断报告",
             "rules": "rules.json",
             "preset": "路径预设",
+            "manifest": "单机纯 ID 清单",
         }
         label = labels.get(kind, "导出文件")
-        if kind == "rules" and path and self._rules is not None:
+        if kind == "manifest":
+            format_label = SINGLEPLAYER_MANIFEST_LABELS.get(manifest_format, manifest_format)
+            format_hint = {
+                "newline": "每行一个 mod_id，先加载的在前。",
+                "semicolon": "分隔符格式：以 ; 连接的纯 mod_id，按加载顺序排列。",
+                "comma": "分隔符格式：以 , 连接的纯 mod_id，按加载顺序排列。",
+            }.get(manifest_format, "")
+            label = f"单机纯 ID 清单（{format_label}）"
+            message = (
+                f"已保存 {label}：\n{path}\n{format_hint}"
+                "仅含 mod_id，不含 Mods= 前缀，也不修改任何游戏文件。"
+            )
+        elif kind == "rules" and path and self._rules is not None:
             if self._rules.source_path and os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(self._rules.source_path)):
                 self._rules_modified = False
                 self.source_bar.set_rules_hint(self._rules_hint_text())
@@ -1567,26 +1664,107 @@ class MainWindow(QMainWindow):
             message = f"已保存 {label}：\n{path}"
         if self.export_drawer.isVisible():
             self.export_drawer.show_saved(message)
-        elif kind in ("markdown", "json", "server", "rules"):
+        elif kind in ("markdown", "json", "server", "rules", "manifest"):
             self._refresh_export_drawer()
             self._position_export_drawer()
             self.export_drawer.show()
             self.export_drawer.raise_()
             self.export_drawer.show_saved(message)
             self._sync_export_button()
-        self._set_status(f"已显式保存{labels.get(kind, '导出文件')}：{path}", "ok")
+        self._set_status(f"已显式保存{label}：{path}", "ok")
 
     def _on_export_failed(self, job_id: str, error_type: str, message: str) -> None:
         if job_id != self._export_job:
             return
         self._export_job = ""
         self._export_kind_for_job = ""
+        self._export_format_for_job = ""
         self._hide_progress_if_idle()
         if isinstance(error_type, str) and error_type in ("ExportBlockedError", "Blocked"):
             self._set_status(message, "error")
         else:
             self._set_status(f"导出失败：{message}", "error")
         self._show_error("导出未完成", message)
+
+    # ================================================================== 参考清单 / 存档 Diff（只读）
+    def _on_compare_reference_requested(self) -> None:
+        if self._scan_result is None or self._analysis is None or self._rules is None:
+            self._set_status("请先完成扫描并等待分析结束，再对比参考清单。", "info")
+            return
+        if self._scan_job or self._analysis_job:
+            self._set_status("分析任务尚未完成，请等待结束后再对比参考清单。", "info")
+            return
+        blockers = order_export_blockers(
+            self._analysis.sort_result, self._analysis.check_result
+        )
+        if blockers:
+            detail = "；".join(blockers[:2])
+            if len(blockers) > 2:
+                detail += f"；等共 {len(blockers)} 项"
+            self._set_status(
+                "当前排序或诊断未通过导出校验，无法确定正式启用顺序：" + detail,
+                "error",
+            )
+            self._show_error(
+                "暂时无法对比参考清单",
+                "当前排序或诊断尚未通过导出校验，无法确定正式启用顺序。\n"
+                "请先处理“冲突诊断”中的阻断项后再进行对比。\n\n" + detail,
+            )
+            return
+        filename, _selected = QFileDialog.getOpenFileName(
+            self,
+            "选择参考清单 / 存档配置（只读）",
+            str(Path(self._default_save_start("placeholder")).parent),
+            "参考清单 (*.json *.txt *.ini);;所有文件 (*)",
+        )
+        if not filename:
+            return
+        if self._diff_job:
+            self.manager.cancel(self._diff_job)
+            self._diff_job = ""
+        function = diff_task(filename, list(self._analysis.sort_result.order))
+        self._diff_job = self.manager.submit("diff", function)
+        self.busy_bar.setValue(2)
+        self.busy_bar.show()
+        self._set_status("正在后台只读解析参考清单并对比当前启用顺序…", "busy")
+
+    def _on_diff_finished(self, job_id: str, result: object) -> None:
+        if job_id != self._diff_job:
+            return
+        self._diff_job = ""
+        self._hide_progress_if_idle()
+        if not isinstance(result, ModListDiff):
+            self._set_status("参考清单对比任务返回了意外结果。", "error")
+            return
+        if self._diff_dialog is not None:
+            try:
+                self._diff_dialog.close()
+            except RuntimeError:
+                pass
+        dialog = DiffDialog(result, self)
+        dialog.copied.connect(lambda message: self._set_status(message, "ok"))
+        self._diff_dialog = dialog
+        dialog.show()
+        dialog.raise_()
+        if result.identical:
+            self._set_status(
+                "参考清单对比完成：当前启用顺序与参考文件完全一致（只读，未修改参考文件）。",
+                "ok",
+            )
+        else:
+            self._set_status(
+                f"参考清单对比完成：新增 {len(result.added)} · 缺失/移除 {len(result.removed)} · "
+                f"顺序变化 {len(result.order_changed)}（只读，未修改参考文件）。",
+                "ok",
+            )
+
+    def _on_diff_failed(self, job_id: str, message: str) -> None:
+        if job_id != self._diff_job:
+            return
+        self._diff_job = ""
+        self._hide_progress_if_idle()
+        self._set_status(f"参考清单对比失败：{message}", "error")
+        self._show_error("参考清单对比失败", message)
 
     # ================================================================== 窗口生命周期
     def resizeEvent(self, event: Any) -> None:
@@ -1607,6 +1785,7 @@ class MainWindow(QMainWindow):
             self._export_job,
             self._detect_job,
             self._preset_job,
+            self._diff_job,
         ):
             if job:
                 self.manager.cancel(job)

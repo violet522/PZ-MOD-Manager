@@ -24,9 +24,13 @@ from core.exporter import (
     export_preset_file,
     export_rules_file,
     export_server_config,
+    export_singleplayer_manifest,
     load_preset_file,
+    order_export_blockers,
+    render_singleplayer_manifest,
     render_server_config,
     server_export_blockers,
+    SINGLEPLAYER_MANIFEST_FORMATS,
 )
 from core.log_parser import parse_logs_from_path
 from core.models import (
@@ -45,6 +49,7 @@ from core.scanner import (
     normalize_version_text,
     scan_mods,
 )
+from core.reference import diff_against_reference, load_reference_file
 from core.sorter import sort_mods, validate_manual_order
 
 
@@ -60,12 +65,18 @@ class AnalysisResult:
     order_uids: list[str]
     ignored_keys: list[str]
     mode: str = "auto"
+    manifest_texts: dict[str, str] = field(default_factory=dict)
 
     @property
     def config_available(self) -> bool:
         return not server_export_blockers(
             self.sort_result, self.check_result, self.config_text
         )
+
+    @property
+    def manifest_available(self) -> bool:
+        """单机纯 ID 清单与服务端片段共用 order_export_blockers 口径。"""
+        return not order_export_blockers(self.sort_result, self.check_result)
 
 
 @dataclass
@@ -96,6 +107,7 @@ class ExportRequest:
     ignored_keys: list[str] = field(default_factory=list)
     log_result: LogParseResult | None = None
     preset: dict[str, str] | None = None
+    manifest_format: str = "newline"
 
 
 def default_enabled_uids(mods: list[ModInfo]) -> list[str]:
@@ -159,6 +171,12 @@ def analysis_core(
     )
     if not server_export_blockers(sort_result, check_result, preview_text):
         config_text = preview_text
+    manifest_texts: dict[str, str] = {}
+    if not order_export_blockers(sort_result, check_result):
+        for manifest_format in SINGLEPLAYER_MANIFEST_FORMATS:
+            manifest_texts[manifest_format] = render_singleplayer_manifest(
+                mods, sort_result.order, manifest_format
+            )
 
     # SortResult.order 只含实际进入约束图的规范 ID；把重复/无效但被勾选的 UID 排到末尾，
     # 以保留用户勾选状态和完整诊断，直到用户取消多余副本。
@@ -190,6 +208,7 @@ def analysis_core(
         order_uids=order_uids,
         ignored_keys=ignored_list,
         mode=mode,
+        manifest_texts=manifest_texts,
     )
 
 
@@ -361,6 +380,31 @@ def export_task(
                 path=path_text,
                 bytes_written=len(checked.config_text.encode("utf-8")),
             )
+        if kind == "manifest":
+            blockers = order_export_blockers(
+                checked.sort_result, checked.check_result
+            )
+            if blockers:
+                raise ExportBlockedError(
+                    "单机清单导出已锁定：" + "；".join(blockers[:4])
+                )
+            manifest_format = request.manifest_format
+            if manifest_format not in SINGLEPLAYER_MANIFEST_FORMATS:
+                raise ValueError(f"未知的单机清单格式：{manifest_format}")
+            manifest_text = checked.manifest_texts.get(manifest_format)
+            if manifest_text is None:
+                manifest_text = render_singleplayer_manifest(
+                    request.mods, checked.sort_result.order, manifest_format
+                )
+            progress("正在写入单机纯 ID 清单…", 0.78)
+            path_text = export_singleplayer_manifest(
+                request.destination, manifest_text, protected
+            )
+            return ExportOutcome(
+                kind=kind,
+                path=path_text,
+                bytes_written=Path(path_text).stat().st_size,
+            )
         if kind not in {"markdown", "json"}:
             raise ValueError(f"未知导出类型：{kind}")
 
@@ -386,6 +430,29 @@ def export_task(
             path_text = export_json_report(request.destination, report_data, protected)
             size = Path(path_text).stat().st_size
         return ExportOutcome(kind=kind, path=path_text, bytes_written=size)
+
+    return run
+
+
+def diff_task(
+    reference_path: str,
+    current_mod_ids: list[str],
+) -> Callable[[Callable[[str, float], None], Callable[[], bool]], Any]:
+    """后台只读解析参考清单并与当前有序启用清单对比（不写任何文件）。"""
+
+    def run(
+        progress: Callable[[str, float], None], cancel: Callable[[], bool]
+    ) -> Any:
+        if cancel():
+            raise OperationCancelled()
+        progress("正在只读解析参考清单…", 0.15)
+        snapshot = load_reference_file(reference_path)
+        if cancel():
+            raise OperationCancelled()
+        progress("正在对比当前启用清单…", 0.7)
+        diff = diff_against_reference(current_mod_ids, snapshot)
+        progress("参考清单对比完成", 1.0)
+        return diff
 
     return run
 
