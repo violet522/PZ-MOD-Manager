@@ -1077,6 +1077,24 @@ QPushButton#diffButton:disabled {
     border-color: #E1E8EC;
     color: #9CAAB5;
 }
+QPushButton#defaultBackupButton {
+    background: #FFFFFF;
+    border: 1px solid #9FC6D0;
+    border-radius: 8px;
+    padding: 7px 12px;
+    color: #1E5562;
+    font-size: 9.1pt;
+    font-weight: 600;
+}
+QPushButton#defaultBackupButton:hover {
+    background: #EBF5F7;
+    border-color: #6FA5B4;
+}
+QPushButton#defaultBackupButton:disabled {
+    background: #F5F7F8;
+    border-color: #E1E8EC;
+    color: #9CAAB5;
+}
 
 QDialog#diffDialog {
     background: #F4F7F8;

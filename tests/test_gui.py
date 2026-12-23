@@ -24,6 +24,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
 from core.models import ISSUE_INCOMPATIBLE, LogParseResult, load_rules
+from core.exporter import render_default_backup
 from core.reference import render_diff_markdown
 from core.scanner import scan_mods
 from core.sorter import sort_mods
@@ -819,6 +820,7 @@ class ManifestAndDiffUiTests(GuiFixture):
         self.assertFalse(drawer.is_manifest_available())
         self.assertFalse(drawer.copy_manifest_button.isEnabled())
         self.assertFalse(drawer.save_manifest_button.isEnabled())
+        self.assertFalse(drawer.default_backup_button.isEnabled())
         self.assertFalse(drawer.diff_button.isEnabled())
         self.assertIn("单机清单已锁定", drawer.manifest_view.toPlainText())
         self.assertIn("单机清单已锁定", drawer.manifest_hint.text())
@@ -839,11 +841,94 @@ class ManifestAndDiffUiTests(GuiFixture):
         self.assertTrue(drawer.is_manifest_available())
         self.assertTrue(drawer.copy_manifest_button.isEnabled())
         self.assertTrue(drawer.save_manifest_button.isEnabled())
+        self.assertTrue(drawer.default_backup_button.isEnabled())
         self.assertTrue(drawer.diff_button.isEnabled())
         self.assertEqual(
             drawer.manifest_view.toPlainText().splitlines(),
             window._analysis.sort_result.order,
         )
+        window.close()
+
+    def test_default_backup_uses_save_as_and_never_writes_game_path(self) -> None:
+        window = self.make_window("valid")
+        self.scan_window(window)
+        window._toggle_export_drawer()
+        _settle(self.app, 150)
+        drawer = window.export_drawer
+        self.assertTrue(drawer.default_backup_button.isEnabled())
+        self.assertEqual(drawer.default_backup_button.text(), "导出 default.txt 备份副本…")
+        self.assertIn("不会覆盖游戏目录的原始 default.txt", drawer.default_backup_hint.text())
+        out_dir = self.tmp / "default_backup_exports"
+        out_dir.mkdir(exist_ok=True)
+        target = out_dir / "default-backup.txt"
+        ask_calls: list[tuple[str, str, str, str]] = []
+
+        def fake_ask(title: str, default_name: str, file_filter: str, suffix: str) -> str:
+            ask_calls.append((title, default_name, file_filter, suffix))
+            return str(target)
+
+        window._ask_save_path = fake_ask
+        drawer.default_backup_button.click()
+        self.assertEqual(len(ask_calls), 1, "必须且只弹一次显式另存为")
+        title, default_name, _file_filter, suffix = ask_calls[0]
+        self.assertIn("default.txt 备份副本", title)
+        self.assertEqual(default_name, "default-backup.txt")
+        self.assertEqual(suffix, ".txt")
+        default_start = window._default_save_start(default_name)
+        self.assertNotIn("Zomboid", default_start)
+        self.assertNotEqual(
+            Path(default_start).resolve(strict=False),
+            (Path.home() / "Zomboid" / "mods" / "default.txt").resolve(strict=False),
+        )
+        self.assertTrue(_wait_until(self.app, lambda: not window._export_job, 12.0))
+        _settle(self.app, 100)
+        expected = render_default_backup(
+            window._scan_result.mods, window._analysis.sort_result.order
+        )
+        self.assertEqual(target.read_text(encoding="utf-8"), expected)
+        self.assertTrue(expected.startswith("VERSION = 1,\n\nmods\n{\n"))
+        self.assertIn("    mod = CoreFramework,\n", expected)
+        self.assertIn("maps\n{\n    map = OverTheRiver,\n}", expected)
+        self.assertIn("已保存 default.txt 备份副本", drawer.saved_label.text())
+        self.assertIn(str(target), drawer.saved_label.text())
+        self.assertIn("未写入或覆盖游戏目录", drawer.saved_label.text())
+        self.assertIn("已显式保存default.txt 备份副本", window.status_label.text())
+        self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
+
+        # 即使用户在另存为里手动选择了游戏原始路径，也拒绝写盘并保持文件不变。
+        game_target = self.tmp / "Zomboid" / "mods" / "default.txt"
+        window._ask_save_path = lambda *_args: str(game_target)
+        drawer.default_backup_button.click()
+        self.assertTrue(_wait_until(self.app, lambda: not window._export_job, 12.0))
+        _settle(self.app, 100)
+        self.assertFalse(game_target.exists())
+        self.assertTrue(window._ui_errors)  # type: ignore[attr-defined]
+        self.assertEqual(window._ui_errors[-1][0], "导出未完成")  # type: ignore[attr-defined]
+        self.assertIn("不会直接写入或覆盖游戏目录", window._ui_errors[-1][1])  # type: ignore[attr-defined]
+        self.assertIn("导出失败：", window.status_label.text())
+        window.close()
+
+    def test_default_backup_is_blocked_when_order_invalid(self) -> None:
+        window = self.make_window("issues")
+        self.scan_window(window)
+        window._toggle_export_drawer()
+        _settle(self.app, 150)
+        drawer = window.export_drawer
+        self.assertFalse(drawer.default_backup_button.isEnabled())
+        self.assertIn("不会覆盖游戏目录的原始 default.txt", drawer.default_backup_hint.text())
+        with patch.object(
+            window,
+            "_ask_save_path",
+            side_effect=AssertionError("blocked default backup must not open save dialog"),
+        ):
+            window._request_export("default_backup")
+        self.assertFalse(window._export_job)
+        self.assertTrue(window._ui_errors)  # type: ignore[attr-defined]
+        self.assertEqual(window._ui_errors[-1][0], "default.txt 备份副本已锁定")  # type: ignore[attr-defined]
+        self.assertIn("尚未写出任何文件", window._ui_errors[-1][1])  # type: ignore[attr-defined]
+        self.assertIn("硬约束未满足", window._ui_errors[-1][1])  # type: ignore[attr-defined]
+        self.assertIn("default.txt 备份副本暂不可导出", window.status_label.text())
+        self.assertIn("硬约束未满足", window.status_label.text())
         window.close()
 
     def test_compare_reference_ini_runs_in_worker_and_dialog_copies_markdown(self) -> None:

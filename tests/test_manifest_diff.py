@@ -7,6 +7,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -15,8 +16,11 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from core.exporter import (
     build_report_data,
+    export_default_backup,
     export_singleplayer_manifest,
+    is_game_default_txt_path,
     order_export_blockers,
+    render_default_backup,
     render_singleplayer_manifest,
     server_export_blockers,
 )
@@ -191,6 +195,226 @@ class ManifestExportTests(FixtureBase):
                         [str(self.sample / "valid" / "local" / "mods")],
                     )
                 self.assertFalse(dangerous.exists())
+
+
+def _parse_default_backup(text: str) -> tuple[list[str], list[str]]:
+    """测试辅助：按 VERSION / mods / maps 结构提取两类条目。"""
+    lines = text.splitlines()
+    if lines[0] != "VERSION = 1,":
+        raise AssertionError("VERSION header missing")
+    if "mods" not in lines or "maps" not in lines:
+        raise AssertionError("mods/maps blocks missing")
+    if text.count("{") != 2 or text.count("}") != 2:
+        raise AssertionError("expected exactly two blocks")
+
+    def block(name: str, key: str) -> list[str]:
+        start = lines.index(name)
+        if lines[start + 1] != "{":
+            raise AssertionError(f"{name} block opening brace missing")
+        end = lines.index("}", start + 2)
+        entries: list[str] = []
+        for line in lines[start + 2 : end]:
+            prefix = f"    {key} = "
+            if not line.startswith(prefix) or not line.endswith(","):
+                raise AssertionError(f"invalid {name} entry: {line!r}")
+            entries.append(line[len(prefix) : -1])
+        return entries
+
+    return block("mods", "mod"), block("maps", "map")
+
+
+class DefaultBackupExportTests(FixtureBase):
+    def _valid_analysis(self):
+        scan = self.scan("valid", "42.13.1")
+        enabled = default_enabled_uids(scan.mods)
+        return scan, enabled, analysis_core(scan.mods, self.rules, enabled)
+
+    def test_render_default_backup_standard_structure_and_map_order(self) -> None:
+        scan, _enabled, result = self._valid_analysis()
+        order = result.sort_result.order
+        text = render_default_backup(scan.mods, order)
+        mods, maps = _parse_default_backup(text)
+        self.assertEqual(mods, order)
+        self.assertEqual(
+            maps,
+            ["OverTheRiver"],
+            "maps 应来自启用 MOD 的 media/maps/<文件夹>，而不是凭空生成",
+        )
+        self.assertTrue(text.startswith("VERSION = 1,\n\nmods\n{\n"))
+        self.assertTrue(text.endswith("}\n"))
+        self.assertNotIn("Mods=", text)
+        self.assertNotIn("WorkshopItems=", text)
+        self.assertNotIn("Muldraugh, KY", text)
+
+        # 多个地图 MOD 时按加载顺序收集，并按文件夹名大小写不敏感去重。
+        fake_mods = [
+            SimpleNamespace(
+                mod_id="MapEarlier",
+                all_paths=[
+                    "media/maps/MapB/one.lotheader",
+                    "media/maps/MapA/one.lotheader",
+                ],
+            ),
+            SimpleNamespace(
+                mod_id="MapLater",
+                all_paths=[
+                    "media/maps/mapb/two.lotheader",
+                    "media/maps/MapC/two.lotheader",
+                    "media/lua/shared/NotAMap.lua",
+                ],
+            ),
+            SimpleNamespace(mod_id="NoMap", all_paths=["media/lua/shared/NoMap.lua"]),
+        ]
+        mixed = render_default_backup(
+            fake_mods, ["MapLater", "MapEarlier", "NoMap"]
+        )
+        mixed_mods, mixed_maps = _parse_default_backup(mixed)
+        self.assertEqual(mixed_mods, ["MapLater", "MapEarlier", "NoMap"])
+        self.assertEqual(mixed_maps, ["mapb", "MapC", "MapA"])
+        # 无地图的清单仍保留空的 maps 区块。
+        empty_maps, empty_list = _parse_default_backup(
+            render_default_backup(fake_mods, ["NoMap"])
+        )
+        self.assertEqual(empty_maps, ["NoMap"])
+        self.assertEqual(empty_list, [])
+        # 与纯 ID 清单一样的顺序/ID 校验证。
+        with self.assertRaises(ExportError):
+            render_default_backup(scan.mods, list(order) + ["Unknown"])
+        with self.assertRaises(ExportError):
+            render_default_backup(scan.mods, [order[0], order[0]])
+        bad = SimpleNamespace(mod_id="BadMap", all_paths=["media/maps/ Oops/a.lotheader"])
+        with self.assertRaises(ExportError):
+            render_default_backup([bad], ["BadMap"])
+
+    def test_worker_exports_default_backup_and_blocks_hard_constraints(self) -> None:
+        scan, enabled, result = self._valid_analysis()
+        order_ids = result.sort_result.order
+        uid_by_id = {mod.mod_id: mod.uid for mod in scan.mods}
+        order_uids = [uid_by_id[mod_id] for mod_id in order_ids]
+        out_dir = self.root / "default_backup_exports"
+        out_dir.mkdir(exist_ok=True)
+        target = out_dir / "default-backup.txt"
+        request = ExportRequest(
+            kind="default_backup",
+            destination=str(target),
+            mods=scan.mods,
+            rules=self.rules,
+            target_version="42.13.1",
+            enabled_uids=enabled,
+            order_uids=order_uids,
+        )
+        outcome = export_task(request)(lambda _m, _f: None, lambda: False)
+        self.assertEqual(outcome.kind, "default_backup")
+        self.assertEqual(Path(outcome.path), target)
+        content = target.read_text(encoding="utf-8")
+        self.assertEqual(content, render_default_backup(scan.mods, order_ids))
+        mods, maps = _parse_default_backup(content)
+        self.assertEqual(mods, order_ids)
+        self.assertEqual(maps, ["OverTheRiver"])
+
+        # 循环依赖与缺前置：Worker 与 Mods= 一样在写盘前拒绝。
+        issue_scan = self.scan("issues", "42.13.1")
+        mods_by_id = {mod.mod_id: mod for mod in issue_scan.mods}
+        for label, enabled_ids in (
+            ("cycle", ["LoopAlpha", "LoopBeta"]),
+            ("missing", ["NeedsMissing"]),
+        ):
+            with self.subTest(case=label):
+                enabled_uids = [mods_by_id[mod_id].uid for mod_id in enabled_ids]
+                blocked_target = out_dir / f"blocked-{label}.txt"
+                blocked_request = ExportRequest(
+                    kind="default_backup",
+                    destination=str(blocked_target),
+                    mods=issue_scan.mods,
+                    rules=self.rules,
+                    target_version="42.13.1",
+                    enabled_uids=enabled_uids,
+                    order_uids=enabled_uids,
+                )
+                with self.assertRaises(ExportBlockedError) as ctx:
+                    export_task(blocked_request)(lambda _m, _f: None, lambda: False)
+                self.assertIn("default.txt 备份导出已锁定", str(ctx.exception))
+                self.assertFalse(blocked_target.exists())
+
+    def test_default_backup_gate_matches_server_for_active_and_ignored_errors(self) -> None:
+        scan = self.scan("issues", "42.13.1")
+        rivals = [mod for mod in scan.mods if mod.mod_id in {"RivalA", "RivalB"}]
+        enabled = [mod.uid for mod in rivals]
+        active = analysis_core(scan.mods, self.rules, enabled)
+        self.assertTrue(active.sort_result.ok)
+        self.assertFalse(active.manifest_available)
+        self.assertFalse(active.config_available)
+        self.assertTrue(order_export_blockers(active.sort_result, active.check_result))
+        incompatible = next(
+            issue for issue in active.check_result.issues if issue.code == "INCOMPATIBLE_MODS"
+        )
+        target = self.root / "default_backup_exports" / "rivals-backup.txt"
+        target.parent.mkdir(exist_ok=True)
+        blocked_request = ExportRequest(
+            kind="default_backup",
+            destination=str(target),
+            mods=scan.mods,
+            rules=self.rules,
+            target_version="42.13.1",
+            enabled_uids=enabled,
+            order_uids=enabled,
+        )
+        with self.assertRaises(ExportBlockedError):
+            export_task(blocked_request)(lambda _m, _f: None, lambda: False)
+        self.assertFalse(target.exists())
+        # 明确忽略该互斥 ERROR 后：与 Mods= 同步放行，生成备份写入。
+        ignored = analysis_core(
+            scan.mods, self.rules, enabled, ignored_keys=[incompatible.group_key]
+        )
+        self.assertTrue(ignored.sort_result.ok)
+        self.assertEqual(ignored.check_result.error_count, 0)
+        self.assertTrue(ignored.manifest_available)
+        ignored_request = ExportRequest(
+            kind="default_backup",
+            destination=str(target),
+            mods=scan.mods,
+            rules=self.rules,
+            target_version="42.13.1",
+            enabled_uids=enabled,
+            order_uids=enabled,
+            ignored_keys=[incompatible.group_key],
+        )
+        export_task(ignored_request)(lambda _m, _f: None, lambda: False)
+        mods, maps = _parse_default_backup(target.read_text(encoding="utf-8"))
+        self.assertEqual(mods, ["RivalA", "RivalB"])
+        self.assertEqual(maps, [])
+
+    def test_default_backup_refuses_game_directory_and_protected_paths(self) -> None:
+        text = render_default_backup([SimpleNamespace(mod_id="Only", all_paths=[])], ["Only"])
+        game_path = self.root / "Zomboid" / "mods" / "default.txt"
+        self.assertTrue(is_game_default_txt_path(game_path))
+        with self.assertRaises(ExportError) as ctx:
+            export_default_backup(game_path, text)
+        self.assertIn("不会直接写入或覆盖游戏目录", str(ctx.exception))
+        self.assertIn("Zomboid\\mods\\default.txt", str(ctx.exception))
+        self.assertFalse(game_path.exists())
+        # 备份目录里同样可以命名为 default.txt；只拒绝 Zomboid/mods 下的游戏原文件路径。
+        backup_path = self.root / "safe-backups" / "default.txt"
+        self.assertFalse(is_game_default_txt_path(backup_path))
+        export_default_backup(backup_path, text)
+        self.assertEqual(backup_path.read_text(encoding="utf-8"), text)
+        # 继续遵守现有只读保护：MOD 根目录内与 .ini 均拒绝。
+        protected_target = (
+            self.sample / "valid" / "local" / "mods" / "MechanicsTweaks" / "default-backup.txt"
+        )
+        with self.assertRaises(ExportError):
+            export_default_backup(
+                protected_target,
+                text,
+                [str(self.sample / "valid" / "local" / "mods")],
+            )
+        self.assertFalse(protected_target.exists())
+        with self.assertRaises(ExportError):
+            export_default_backup(self.root / "backup.ini", text)
+        # 直接构造真实默认路径也命中同一保护（只做判断/拒绝，不尝试写入）。
+        self.assertTrue(
+            is_game_default_txt_path(Path.home() / "Zomboid" / "mods" / "default.txt")
+        )
 
 
 class ReferenceParserAndDiffTests(FixtureBase):

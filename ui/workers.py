@@ -19,6 +19,7 @@ from core.checker import check_mods
 from core.exporter import (
     build_report_data,
     collect_protected_roots,
+    export_default_backup,
     export_json_report,
     export_markdown_report,
     export_preset_file,
@@ -27,6 +28,7 @@ from core.exporter import (
     export_singleplayer_manifest,
     load_preset_file,
     order_export_blockers,
+    render_default_backup,
     render_singleplayer_manifest,
     render_server_config,
     server_export_blockers,
@@ -399,6 +401,26 @@ def export_task(
             progress("正在写入单机纯 ID 清单…", 0.78)
             path_text = export_singleplayer_manifest(
                 request.destination, manifest_text, protected
+            )
+            return ExportOutcome(
+                kind=kind,
+                path=path_text,
+                bytes_written=Path(path_text).stat().st_size,
+            )
+        if kind == "default_backup":
+            blockers = order_export_blockers(
+                checked.sort_result, checked.check_result
+            )
+            if blockers:
+                raise ExportBlockedError(
+                    "default.txt 备份导出已锁定：" + "；".join(blockers[:4])
+                )
+            progress("正在生成 default.txt 备份副本…", 0.78)
+            backup_text = render_default_backup(
+                request.mods, checked.sort_result.order
+            )
+            path_text = export_default_backup(
+                request.destination, backup_text, protected
             )
             return ExportOutcome(
                 kind=kind,

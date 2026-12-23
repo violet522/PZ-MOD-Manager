@@ -24,7 +24,7 @@ from .scanner import normalize_version_text
 
 
 TOOL_NAME = "PZ Mod Manager"
-TOOL_VERSION = "1.1.0"
+TOOL_VERSION = "1.2.0"
 REPORT_SCHEMA = "pz-mod-manager-report/1"
 PRESET_SCHEMA = "pz-mod-manager-preset/1"
 SINGLEPLAYER_MANIFEST_FORMATS = ("newline", "semicolon", "comma")
@@ -161,6 +161,73 @@ def render_singleplayer_manifest(
                 f"mod_id 含分隔符 {delimiter!r} 或换行符，无法生成 {manifest_format} 清单：{mod_id!r}"
             )
     return delimiter.join(mod_ids)
+
+
+def _map_folders_in_order(mods: Sequence[ModInfo], order: Sequence[str]) -> list[str]:
+    """按加载顺序收集启用 MOD 的 media/maps/<文件夹>，大小写不敏感去重。"""
+    map_names: list[str] = []
+    seen: set[str] = set()
+    for mod in _mods_in_order(mods, order):
+        for rel_path in mod.all_paths:
+            parts = rel_path.replace("\\", "/").split("/")
+            if (
+                len(parts) >= 4
+                and parts[0].casefold() == "media"
+                and parts[1].casefold() == "maps"
+            ):
+                map_name = parts[2].strip()
+                if not map_name:
+                    continue
+                if "\n" in map_name or "\r" in map_name or map_name != parts[2]:
+                    raise ExportError(f"地图文件夹名包含非法空白或换行，无法生成 default.txt：{parts[2]!r}")
+                key = map_name.casefold()
+                if key not in seen:
+                    seen.add(key)
+                    map_names.append(map_name)
+    return map_names
+
+
+def render_default_backup(mods: Sequence[ModInfo], order: Sequence[str]) -> str:
+    """生成单机 Zomboid/mods/default.txt 结构的备份副本文本。
+
+    结构遵循游戏实际格式::
+
+        VERSION = 1,
+
+        mods
+        {
+            mod = ModA,
+            mod = ModB,
+        }
+
+        maps
+        {
+            map = SomeMapFolder,
+        }
+
+    ``mods`` 严格按 ``order``（先加载的在前）；``maps`` 按相同加载顺序收集启用
+    MOD 有效层中的 ``media/maps/<文件夹>`` 并去重。本函数只生成文本，不读取或
+    改写游戏目录；默认不凭空加入原版地图。
+    """
+    entries = _mods_in_order(mods, order)
+    mod_ids = [mod.mod_id for mod in entries]
+    for mod_id in mod_ids:
+        if (
+            not mod_id
+            or mod_id != mod_id.strip()
+            or "\n" in mod_id
+            or "\r" in mod_id
+        ):
+            raise ExportError(
+                f"mod_id 含换行或首尾空白，无法生成 default.txt：{mod_id!r}"
+            )
+    map_names = _map_folders_in_order(mods, order)
+    lines = ["VERSION = 1,", "", "mods", "{"]
+    lines.extend(f"    mod = {mod_id}," for mod_id in mod_ids)
+    lines.extend(("}", "", "maps", "{"))
+    lines.extend(f"    map = {map_name}," for map_name in map_names)
+    lines.extend(("}", ""))
+    return "\n".join(lines)
 
 
 def _iso_now() -> str:
@@ -599,6 +666,34 @@ def export_singleplayer_manifest(
     """显式保存纯 ID 清单为 .txt；与其它导出共用只读保护与原子写入。"""
     path = ensure_safe_destination(destination, protected_roots)
     text = str(manifest_text)
+    if text and not text.endswith("\n"):
+        text += "\n"
+    return str(write_text_atomic(path, text))
+
+
+def is_game_default_txt_path(destination: str | os.PathLike[str]) -> bool:
+    """目标是否为游戏原始单机列表（任何 .../Zomboid/mods/default.txt）。"""
+    try:
+        resolved = Path(destination).expanduser().resolve(strict=False)
+    except OSError:
+        return False
+    parts = [part.casefold() for part in resolved.parts]
+    return len(parts) >= 3 and parts[-3:] == ["zomboid", "mods", "default.txt"]
+
+
+def export_default_backup(
+    destination: str | os.PathLike[str],
+    backup_text: str,
+    protected_roots: Iterable[str | os.PathLike[str]] = (),
+) -> str:
+    """显式另存 default.txt 备份副本；绝不直接覆盖游戏目录的原始 default.txt。"""
+    if is_game_default_txt_path(destination):
+        raise ExportError(
+            "为保护游戏原始 MOD 清单，不会直接写入或覆盖游戏目录中的 "
+            "Zomboid\\mods\\default.txt。请将备份副本另存到桌面或独立备份目录。"
+        )
+    path = ensure_safe_destination(destination, protected_roots)
+    text = str(backup_text)
     if text and not text.endswith("\n"):
         text += "\n"
     return str(write_text_atomic(path, text))

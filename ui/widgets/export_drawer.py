@@ -39,6 +39,7 @@ class ExportDrawer(QFrame):
     manifestFormatChanged = Signal(str)
     copyManifestRequested = Signal(str)
     saveManifestRequested = Signal(str)
+    exportDefaultBackupRequested = Signal()
     compareReferenceRequested = Signal()
 
     def __init__(self, parent: QWidget | None = None):
@@ -208,6 +209,23 @@ class ExportDrawer(QFrame):
         )
         manifest_buttons.addWidget(self.save_manifest_button)
         layout.addLayout(manifest_buttons)
+        self.default_backup_button = QPushButton("导出 default.txt 备份副本…")
+        self.default_backup_button.setObjectName("defaultBackupButton")
+        self.default_backup_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.default_backup_button.setToolTip(
+            "按单机 Zomboid/mods/default.txt 的 VERSION / mods / maps 标准结构生成备份副本。\n"
+            "只弹出“另存为”，不会默认写入或覆盖 %userprofile%\\Zomboid\\mods\\default.txt。"
+        )
+        self.default_backup_button.clicked.connect(
+            lambda _checked=False: self.exportDefaultBackupRequested.emit()
+        )
+        layout.addWidget(self.default_backup_button)
+        self.default_backup_hint = QLabel(
+            "另存为备份副本（VERSION / mods / maps），不会覆盖游戏目录的原始 default.txt。"
+        )
+        self.default_backup_hint.setObjectName("manifestHint")
+        self.default_backup_hint.setWordWrap(True)
+        layout.addWidget(self.default_backup_hint)
 
         divider2 = QFrame()
         divider2.setObjectName("drawerDivider")
@@ -275,7 +293,7 @@ class ExportDrawer(QFrame):
         safety_layout.addWidget(safety_title)
         safety_layout.addWidget(safety_text)
         layout.addWidget(safety)
-        footer = QLabel("PZ Mod Manager 1.1.0  ·  PySide6")
+        footer = QLabel("PZ Mod Manager 1.2.0  ·  PySide6")
         footer.setObjectName("drawerFooter")
         footer.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(footer)
@@ -353,6 +371,7 @@ class ExportDrawer(QFrame):
         available = self._manifest_available
         self.copy_manifest_button.setEnabled(available)
         self.save_manifest_button.setEnabled(available)
+        self.default_backup_button.setEnabled(available)
         self.diff_button.setEnabled(available)
         if available:
             text = self._manifest_texts.get(self.manifest_format(), "")

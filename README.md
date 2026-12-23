@@ -1,6 +1,6 @@
 # PZ Mod Manager
 
-面向《僵尸毁灭工程》（Project Zomboid）的本地桌面工具：**MOD 冲突检查、依赖校验、智能分层排序、`console.txt` / `coop-console.txt` 报错解析、服务端配置片段导出、单机纯 ID 清单导出与存档/参考清单 Diff**。仅使用 Python 3.10+ 与 PySide6（QtWidgets / QtCore / QtGui），没有 tkinter、PyQt、WebView 或网络请求。
+面向《僵尸毁灭工程》（Project Zomboid）的本地桌面工具：**MOD 冲突检查、依赖校验、智能分层排序、`console.txt` / `coop-console.txt` 报错解析、服务端配置片段导出、单机纯 ID 清单与 `default.txt` 备份导出、存档/参考清单 Diff**。仅使用 Python 3.10+ 与 PySide6（QtWidgets / QtCore / QtGui），没有 tkinter、PyQt、WebView 或网络请求。
 
 ![模组与加载顺序](screenshots/01-mods-and-order.png)
 
@@ -10,13 +10,13 @@ GitHub 仓库：<https://github.com/violet522/PZ-MOD-Manager>
 
 ## 下载发布版（GitHub Releases）
 
-- [最新发布](https://github.com/violet522/PZ-MOD-Manager/releases/latest) · [v1.1.0 发布页](https://github.com/violet522/PZ-MOD-Manager/releases/tag/v1.1.0)
-- **推荐**：[PZModManager-windows-x64.zip](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.1.0/PZModManager-windows-x64.zip)（约 42.3 MB）。下载后**完整解压**，双击 `PZModManager\PZModManager.exe`；必须保留同级 `_internal` 文件夹。
-- [PZModManager.exe](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.1.0/PZModManager.exe)（约 1.9 MB）：仅用于更新已经解压的目录版主程序，**不能单独运行**；替换 EXE 后请保留原有 `_internal`。
-- [SHA256SUMS.txt](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.1.0/SHA256SUMS.txt)：发布资产校验值。PowerShell 可用 `Get-FileHash .\PZModManager-windows-x64.zip -Algorithm SHA256` 本地核对。
+- [最新发布](https://github.com/violet522/PZ-MOD-Manager/releases/latest) · [v1.2.0 发布页](https://github.com/violet522/PZ-MOD-Manager/releases/tag/v1.2.0)
+- **推荐**：[PZModManager-windows-x64.zip](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.2.0/PZModManager-windows-x64.zip)（约 42.3 MB）。下载后**完整解压**，双击 `PZModManager\PZModManager.exe`；必须保留同级 `_internal` 文件夹。
+- [PZModManager.exe](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.2.0/PZModManager.exe)（约 1.9 MB）：仅用于更新已经解压的目录版主程序，**不能单独运行**；替换 EXE 后请保留原有 `_internal`。
+- [SHA256SUMS.txt](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.2.0/SHA256SUMS.txt)：发布资产校验值。PowerShell 可用 `Get-FileHash .\PZModManager-windows-x64.zip -Algorithm SHA256` 本地核对。
 - 发布资产附在 GitHub Release 中，不提交到 Git 历史；`dist/`、`.venv/`、缓存与临时日志已写入 `.gitignore`，请勿从源码仓库直接寻找可执行文件。
 
-本版本发布说明见 [docs/RELEASE_NOTES_v1.1.0.md](docs/RELEASE_NOTES_v1.1.0.md)；v1.0.0 历史记录见 [docs/RELEASE_NOTES_v1.0.0.md](docs/RELEASE_NOTES_v1.0.0.md)。
+本版本发布说明见 [docs/RELEASE_NOTES_v1.2.0.md](docs/RELEASE_NOTES_v1.2.0.md)；历史版本见 [v1.1.0](docs/RELEASE_NOTES_v1.1.0.md) 与 [v1.0.0](docs/RELEASE_NOTES_v1.0.0.md)。
 
 ## 源码运行（快速开始）
 
@@ -38,7 +38,7 @@ python -m venv .venv
 3. 在 **模组与排序** 页查看顺序、勾选/停用、拖动启用行、切换“锁定”、点“智能排序”；选中任一行可在右侧看硬约束与分层依据。
 4. 在 **冲突诊断** 页按 ERROR / WARNING / INFO 筛选或搜索；可“忽略此项”或“定位 MOD”。
 5. 在 **日志诊断** 页选择 Zomboid 目录（或其下的 `logs`）或单个日志文件，点“解析日志”，选中的报错会展示完整堆栈与可能相关的 MOD。
-6. 顶部 **导出中心**（`Ctrl+E`）打开右侧抽屉（可滚动）：复制服务端片段、导出单机纯 ID 清单（换行 / `;` / `,`）、打开“对比现有清单 / 存档…”，或显式导出 Markdown / JSON 报告与规则文件。
+6. 顶部 **导出中心**（`Ctrl+E`）打开右侧抽屉（可滚动）：复制服务端片段、导出单机纯 ID 清单（换行 / `;` / `,`）、**导出 `default.txt` 备份副本**（仅另存为）、打开“对比现有清单 / 存档…”，或显式导出 Markdown / JSON 报告与规则文件。
 
 没有真实 MOD 也可直接体验：仓库自带 `sample_data/` 合成数据与 `sample_data/presets/*.json` 预设，不含任何真实工坊内容。重新生成：
 
@@ -185,6 +185,7 @@ MyMod/
 | --- | --- | --- |
 | 服务端配置片段 | `server-settings-snippet.txt` | 恰好两行 `Mods=…`、`WorkshopItems=…`；`WorkshopItems` 按加载顺序去重工坊号。仅可复制或另存 `.txt`。 |
 | 单机纯 ID 清单 | `singleplayer-mods-newline.txt` / `singleplayer-mods-semicolon.txt` / `singleplayer-mods-comma.txt` | 只含已启用且排好序的 `mod_id`（先加载的在前）；支持换行（每行一个）、分号 `;`、逗号 `,`；可复制到剪贴板或显式另存 `.txt`。 |
+| `default.txt` 备份副本 | `default-backup.txt` | 按单机 `Zomboid/mods/default.txt` 标准结构生成 `VERSION = 1,`、`mods { mod = … }`、`maps { map = … }`；仅通过“另存为”保存到自定义位置，不覆盖游戏目录的原始 `default.txt`。 |
 | Markdown 报告 | `pz-mod-report.md` | 人类可读：总览、加载顺序、两行配置（有效时）、每条诊断与详情、日志摘要、规则摘要。 |
 | JSON 报告 | `pz-mod-report.json` | `pz-mod-manager-report/1` schema：完整堆栈、约束、文件哈希详情、忽略组、报告时间等。 |
 | 当前规则 | `rules.json` | 把内存中的层 priority 与 manual_overrides 显式写出；保存到源文件同路径才清除“内存已修改”。 |
@@ -195,16 +196,16 @@ MyMod/
 - 扫描只读；哈希、比对、拓扑排序、冲突检查、日志解析、导出重检与写盘都在 `TaskManager` 的 `QThreadPool` / `QRunnable` 中。
 - 排序、勾选、拖拽、锁定、忽略、规则编辑都只更新内存预览。
 - 写盘必须由你通过“保存…”文件对话框明确选路径；后台 Worker 在写盘前再次验证当前手动顺序和错误级诊断，不复用可能过期的界面预览。
-- 导出拒绝写入任何已扫描 MOD 根目录 / 工坊目录 / 本地 mods 目录内；拒绝写入或覆盖 `.ini`、`console.txt`、`coop-console.txt`；不会写出完整服务端 INI，也不修改存档。写文件用同目录临时文件 + `os.replace` 原子替换；显式选择已有目标文件时才可能替换它。
+- 导出拒绝写入任何已扫描 MOD 根目录 / 工坊目录 / 本地 mods 目录内；拒绝写入或覆盖 `.ini`、`console.txt`、`coop-console.txt`；**`default.txt` 备份导出还额外拒绝目标路径以 `Zomboid/mods/default.txt` 结尾**（无论位于哪个盘符或用户目录）；不会写出完整服务端 INI，也不修改存档。写文件用同目录临时文件 + `os.replace` 原子替换；显式选择已有目标文件时才可能替换它。
 - 报告即使排序无效也能显式导出，供排查；但报告中的 `server_config.available` 为 `false`，Markdown 中显示锁定而不会给出可粘贴的 `Mods=` 配置。
 - 工具不联网、不上传路径/日志/内容；界面显示“本地只读 · 无网络请求”。
 
-**导出就绪条件（统一口径）**：`core.exporter.order_export_blockers()` 是所有“可执行加载顺序”导出（服务端片段与单机纯 ID 清单）的共同阻断口径；`server_export_blockers()` 在它之上仅追加“是否已生成片段”的检查。界面抽屉、后台分析、导出 Worker 与报告构建都调用同一口径：排序硬约束全部通过，并且没有未忽略的 ERROR 级诊断（`CheckResult.error_count`）时才允许导出。`WARNING`（普通文件覆盖、仅发现重复安装目录）和 `INFO` 不会阻止导出。循环依赖、缺前置、停用必需前置、重复 `mod_id` 或任何阻断性未忽略 ERROR 都会让纯 ID 清单与服务端片段一起锁定。
+**导出就绪条件（统一口径）**：`core.exporter.order_export_blockers()` 是所有“可执行加载顺序”导出（服务端片段、单机纯 ID 清单、`default.txt` 备份副本与参考清单 Diff 入口）的共同阻断口径；`server_export_blockers()` 在它之上仅追加“是否已生成片段”的检查。界面抽屉、后台分析、导出 Worker 与报告构建都调用同一口径：排序硬约束全部通过，并且没有未忽略的 ERROR 级诊断（`CheckResult.error_count`）时才允许导出。`WARNING`（普通文件覆盖、仅发现重复安装目录）和 `INFO` 不会阻止导出。循环依赖、缺前置、停用必需前置、重复 `mod_id` 或任何阻断性未忽略 ERROR 都会让纯 ID 清单、`default.txt` 备份副本与服务端片段一起锁定。
 
 - `CheckResult.error_count` / `warning_count` / `info_count` **只统计未忽略项**；`ignored_count` 统计全部已忽略项，另有 `ignored_error_count`、`ignored_warning_count`、`ignored_info_count`。JSON 中同时给出 `errors`（未忽略）、`blocking_errors`、`ignored`、`ignored_errors` 等字段，避免“把已忽略错误也算进阻断”的口径混淆。
 - 在冲突页明确忽略一个 ERROR 诊断，会使其退出 `error_count`，从而在硬约束仍有效时同步放行抽屉与 Worker；忽略硬约束类错误（循环、缺前置、重复 ID 等）不会改变 `SortResult.ok=false`，因此始终不能导出。
 - 界面上的总览状态、导出抽屉、底部统计、报告 `server_config.available` 与 Worker 拒绝日志都随同一个 `blockers` 列表变化：例如 `SortResult.ok=true` 但仍有互斥 ERROR 时，总览显示“仍有未忽略错误，导出锁定”，抽屉按钮禁用，Worker 同样拒绝；忽略该互斥 ERROR 后三处同时放行。报告构建即使被误传入旧 `config_text`，只要仍有未忽略错误就会清空配置文本并标记 `available=false`。
-- 单机清单的 `manifest_available`、导出抽屉里的复制/保存/Diff 按钮与 `export_task(kind="manifest")` 的 Worker 重检也使用 `order_export_blockers()`；界面被绕过时 Worker 仍会在写盘前抛出 `ExportBlockedError`。
+- 单机清单的 `manifest_available`、导出抽屉里的复制/保存/`default.txt` 备份/Diff 按钮与 `export_task(kind="manifest"|"default_backup")` 的 Worker 重检也使用 `order_export_blockers()`；界面被绕过时 Worker 仍会在写盘前抛出 `ExportBlockedError`。
 
 ## 单机纯 ID 清单与参考清单 Diff（v1.1.0）
 
@@ -231,6 +232,40 @@ MyMod/
   - **缺失 / 移除 MOD**：参考有、当前没有（按参考顺序）；
   - **顺序变化**：双方都有但相对加载先后改变的项。以“双方共有 MOD 的相对位次”判断，避免新增/移除导致所有后续项的绝对下标变化而产生噪声；同时列出完整清单位置参考第 n 位 → 当前第 m 位，便于核对。例：参考 `[Core, Map, Weapon, Mechanics, ChineseWeapons, LegacyOld]`，当前 `[Core, Weapon, Mechanics, Map, ChineseAlt, ChineseWeapons]` → 新增 `ChineseAlt`、移除 `LegacyOld`、顺序变化 `WeaponPack / MechanicsTweaks / MapExpansion`。
 - 弹窗内“复制 Markdown 摘要”一键复制到剪贴板（不写文件）；摘要包含参考文件名/格式/数量/三类差异与说明。参考文件仅只读打开，不写入、不更新 mtime；工具也不写回游戏存档或 `.ini`。
+
+## `default.txt` 单机 MOD 清单备份（v1.2.0）
+
+- 导出中心“单机纯 ID 清单”区域新增 **“导出 default.txt 备份副本…”** 按钮（与复制/保存/Diff 受同一个 `order_export_blockers()` 门禁控制）。点击后**只弹出“另存为”**，默认文件名 `default-backup.txt`，起始位置是用户文档目录，而不是游戏目录；未确认路径前不写任何文件。
+- 生成内容遵循《僵尸毁灭工程》单机 `Zomboid/mods/default.txt` 的标准结构（缩进 4 空格，文件结尾换行）：
+
+  ```text
+  VERSION = 1,
+
+  mods
+  {
+      mod = CoreFramework,
+      mod = WeaponPack,
+      mod = MechanicsTweaks,
+      mod = MapExpansion,
+      mod = ChineseAlt,
+      mod = ChineseWeapons,
+  }
+
+  maps
+  {
+      map = OverTheRiver,
+  }
+  ```
+
+  - `mods` 条目按当前 `SortResult.order`（先加载的在前），只含已启用且排好序的 `mod_id`；
+  - `maps` 条目按同一加载顺序，从这些启用 MOD 的有效层路径中收集 `media/maps/<文件夹>` 并大小写不敏感去重（例：`sample_data/valid` 的 `MapExpansion/media/maps/OverTheRiver` → `map = OverTheRiver,`）；不凭空加入原版地图，也不读取或猜测旧 `mapOrder`；
+  - 空 `maps` 仍保留标准 `maps { }` 区块；没有任何启用 MOD 时生成空 `mods` / `maps` 区块。
+- **只读原则与路径保护**：
+  - 仅显式另存，绝不默认写入 `%userprofile%\Zomboid\mods\default.txt`。
+  - 即使用户在另存为对话框里手动选中了游戏原始路径，`core.exporter.export_default_backup()` 也拒绝写入任何以 `Zomboid/mods/default.txt` 结尾的目标，并提示改存到桌面或独立备份目录（防止误覆盖游戏原始启用列表）；检查发生在任何文件创建/替换之前。
+  - 继续使用 `ensure_safe_destination()`：拒绝 `.ini`、`console.txt`、`coop-console.txt` 与已扫描 MOD/工坊/本地 mods 目录；仍使用临时文件 + `os.replace` 原子写入。
+  - 保存成功后抽屉底部显示完整保存路径、结构提示与“未写入或覆盖游戏目录中的 default.txt”说明。
+- 校验口径与 `Mods=` 完全一致：硬约束失败（循环依赖、缺前置等）或仍有未忽略的阻断性 ERROR 时，按钮禁用；直接调用导出入口会在弹出另存为之前显示阻断原因，Worker 还会重检并在写盘前拒绝。明确忽略互斥 ERROR 且硬约束有效后可正常导出。
 
 ## 规则文件与默认值
 
@@ -278,7 +313,7 @@ pz_mod_manager/
 │   ├── checker.py         # 依赖、缺失/停用目标、手动覆盖、循环、互斥、覆盖、地图重叠
 │   ├── sorter.py          # 硬约束图、分层评分、Kahn/最小堆、锁定下标、手动顺序验证
 │   ├── log_parser.py      # 两条日志解析、堆栈分组、反查、摘要
-│   ├── exporter.py        # Mods=/WorkshopItems=、单机纯 ID 清单、Markdown/JSON、rules、预设、只读保护、原子写
+│   ├── exporter.py        # Mods=/WorkshopItems=、单机纯 ID 清单、default.txt 备份、Markdown/JSON、rules、预设、只读保护、原子写
 │   └── reference.py       # 参考清单解析（报告/JSON/TXT/INI）与新增/移除/顺序变化 Diff、Markdown 摘要
 ├── ui/
 │   ├── __init__.py
@@ -299,7 +334,7 @@ pz_mod_manager/
 │   ├── test_core.py
 │   ├── test_gui.py
 │   ├── test_main_entry.py     # 冻结规则优先级、Qt 参数、字体回退
-│   ├── test_manifest_diff.py   # 单机清单顺序/阻断与 Diff 解析/分类测试
+│   ├── test_manifest_diff.py   # 单机清单顺序/阻断、default.txt 备份结构与保护、Diff 解析/分类测试
 │   ├── test_regression_checks.py
 │   └── run_regression_checks.py  # 四项 Mock 回归命令行入口
 ├── sample_data/           # 已生成的演示数据
@@ -311,6 +346,8 @@ pz_mod_manager/
 ├── docs/RELEASE_NOTES_v1.0.0.md  # v1.0.0 发布说明与校验值（历史）
 ├── docs/RELEASE_NOTES_v1.1.0.md  # v1.1.0 发布说明与校验值
 ├── docs/SHA256SUMS-v1.1.0.txt    # v1.1.0 ZIP / EXE 的 SHA-256
+├── docs/RELEASE_NOTES_v1.2.0.md  # v1.2.0 发布说明与校验值
+├── docs/SHA256SUMS-v1.2.0.txt    # v1.2.0 ZIP / EXE 的 SHA-256
 └── docs/regression_results.json  # 最近一次 4/4 Mock 回归结果
 ```
 
@@ -332,14 +369,21 @@ pz_mod_manager/
 .\.venv\Scripts\pyinstaller.exe --noconfirm --clean --distpath dist --workpath build\_pyinstaller build\pz_mod_manager.spec
 ```
 
-测试覆盖 **76 个用例**：原有 63 项（规则、扫描、排序、锁定、冲突、日志、报告、GUI/线程集成、四项 Mock 回归）之外，v1.1.0 新增 13 项覆盖单机纯 ID 清单三格式顺序完全等于 `SortResult.order`、循环依赖/缺前置/阻断 ERROR 下清单与 Worker 导出锁定、忽略 ERROR 后的放行、清单的只读路径保护、JSON 报告/TXT/INI 参考解析、重复 ID 处理、Diff 的新增/移除/相对顺序变化（不把单纯新增/移除造成的位移算作顺序变化）、只读不变性，以及界面单机清单复制/保存、按钮锁定/恢复、INI 参考文件后台对比、Markdown 复制和无效排序拦截。
+测试覆盖 **82 个用例**：v1.1.0 的 76 项之外，v1.2.0 新增 6 项覆盖 `default.txt` 标准结构（`VERSION = 1,` / `mods` / `maps`）、`mods` 顺序严格等于 `SortResult.order`、`maps` 按加载顺序去重、无地图时区块仍保留、Worker 写出、循环依赖/缺前置/阻断 ERROR 下的锁定与忽略后的放行、拒绝任何 `Zomboid/mods/default.txt` 目标（包括真实默认路径判断但不尝试写入）、MOD 根目录/`.ini` 保护，以及界面仅弹一次另存为、显式保存路径/提示和无效排序拦截。
+
+## v1.2.0 新增功能摘要（2026-12-23）
+
+1. **`default.txt` 备份副本**：`core/exporter.py` 新增 `render_default_backup()`、`_map_folders_in_order()`、`export_default_backup()` 与 `is_game_default_txt_path()`；生成标准 `VERSION = 1,` / `mods { mod = … }` / `maps { map = … }` 结构，`mods` 严格按 `SortResult.order`，`maps` 取启用 MOD 的 `media/maps/<文件夹>`（按加载顺序去重）。
+2. **只读保护**：`export_default_backup()` 在任何写盘前拒绝目标路径以 `Zomboid/mods/default.txt` 结尾，防止直接覆盖 `%userprofile%\Zomboid\mods\default.txt`；继续使用 `ensure_safe_destination()`（拒绝 `.ini`、日志文件名、MOD 根目录等）与原子写入。主窗口只弹“另存为”，默认文件名为 `default-backup.txt`，不默认写入游戏目录。
+3. **统一阻断与后台写出**：`ui/workers.py` 的 `export_task(kind="default_backup")` 在 Worker 中重算并检查 `order_export_blockers()`；`ui/main_window.py` 在弹出另存为之前先检查阻断原因；`ui/widgets/export_drawer.py` 新增“导出 default.txt 备份副本…”按钮与提示，随同一门禁启用/禁用，并在保存后显示路径、结构与不覆盖游戏目录的提示。
+4. **测试与文档**：`tests/test_manifest_diff.py` 新增 `DefaultBackupExportTests`（4 项），`tests/test_gui.py` 新增 2 项 `ManifestAndDiffUiTests`；更新截图 `07` / `08`、README、架构文档和 v1.2.0 发布说明。
 
 ## Windows 打包版验收
 
 - 旧版 onefile 在受限的 Windows 临时目录策略下，由 PyInstaller 引导器报 `Could not create temporary directory!`，应用代码当时尚未开始执行。现在 spec 已改为 **onedir**：`PZModManager.exe` 与 `_internal/` 一起分发，启动时无需解压到系统临时目录。
-- **规则加载已在打包版实测**：v1.0.0 曾在 `dist\PZModManager\rules.json` 放一份版本为 `1.0-external-priority-check`、framework priority=7 的临时外部规则后启动 EXE，界面 `rulesHint` 显示该外部版本并正常完成示例扫描；删除外部文件后再次启动，界面回退显示内置 `规则 v1.0`。该加载逻辑在 v1.1.0 未改动，临时外部规则已移除。
-- **v1.1.0 打包版实测**：已用 Windows 原生桌面启动最终 `dist\PZModManager\PZModManager.exe`（页脚显示 `PZ Mod Manager 1.1.0 · PySide6`），通过打包界面的路径输入与“扫描并检查”按钮完成只读扫描：状态栏显示“扫描完成：发现 6 个 MOD，共 8 个待检文件。”；打开导出中心后，可访问性树确认“单机纯 ID 清单”标题、格式下拉（默认“换行（每行一个 mod_id）”）以及预览 `CoreFramework\nWeaponPack\nMechanicsTweaks\nMapExpansion\nChineseAlt\nChineseWeapons`，同时存在“复制纯 ID 清单”“保存为 .txt…”和“对比现有清单 / 存档…”按钮；关闭窗口后进程正常退出。
-- **发布包清理**：已删除构建/启动验证残留的 `debug.log`；最终 v1.1.0 目录版 160 个文件、约 108.3 MB（exe 本体 1,923,169 B，其余为 `_internal` 中的 Qt/Python 运行库与内置 `rules.json`）；最终 ZIP 160 个文件条目、约 42.3 MB（44,344,421 B），CRC 校验通过。ZIP 与发布目录中均无 `debug.log`、`__pycache__`、`.pytest_cache`、测试、示例数据、截图、文档、spec 或 `.venv`。
+- **规则加载已在打包版实测**：v1.0.0 曾在 `dist\PZModManager\rules.json` 放一份版本为 `1.0-external-priority-check`、framework priority=7 的临时外部规则后启动 EXE，界面 `rulesHint` 显示该外部版本并正常完成示例扫描；删除外部文件后再次启动，界面回退显示内置 `规则 v1.0`。该加载逻辑在后续版本未改动，临时外部规则已移除。
+- **v1.2.0 打包版实测**：已用 Windows 原生桌面启动最终 `dist\PZModManager\PZModManager.exe`（页脚显示 `PZ Mod Manager 1.2.0 · PySide6`），通过打包界面的路径输入与“扫描并检查”按钮完成只读扫描（状态栏：“扫描完成：发现 6 个 MOD，共 8 个待检文件。”）；打开导出中心后，可访问性树确认 **“导出 default.txt 备份副本…”** 按钮存在且可用，提示为“另存为备份副本（VERSION / mods / maps），不会覆盖游戏目录的原始 default.txt。”，同时可见 v1.1.0 的单机清单格式下拉与预览。关闭窗口后进程正常退出。
+- **发布包清理**：已删除构建/启动验证残留的 `debug.log`；最终 v1.2.0 目录版 160 个文件、约 108.3 MB（exe 本体 1,926,499 B，其余为 `_internal` 中的 Qt/Python 运行库与内置 `rules.json`）；最终 ZIP 160 个文件条目、44,347,785 B（约 42.3 MB），CRC 校验通过。ZIP 与发布目录中均无 `debug.log`、`__pycache__`、`.pytest_cache`、测试、示例数据、截图、文档、spec 或 `.venv`。
 - `debug.log` 是当前系统输入法（搜狗 IME）在窗口获得焦点时写入启动目录的第三方诊断日志，不是本程序生成，也不参与运行；若你本机再次启动后它出现在 `dist\PZModManager\`，重新压缩前删除即可，不要把它当作发布文件。
 - `build/pz_mod_manager.spec` 只定义 onedir 构建；不再分发会触发临时目录解压问题的 onefile exe。修改代码后按上面的 PyInstaller 命令重建，再整体分发 `dist/PZModManager/` 文件夹或重新压缩。
 
@@ -365,7 +409,7 @@ pz_mod_manager/
 | 高风险文件覆盖 + `translate/` 不误报 | PASS | `issues` 的 `media/lua/server/items/distributions.lua` 报 ERROR（ConflictCoreA / NeedsMissing / ConflictCoreB）；`valid` 的 3 个模组共享原始翻译路径，但待检清单 0、翻译类 FILE_OVERWRITE 0 |
 | 锁定后智能排序 | PASS | 手动把 ChineseAlt 移到 MapExpansion 前；锁定 ChineseAlt 后智能排序保持其在第 4 位（`locked_ids=['ChineseAlt']`）；解锁后恢复 MapExpansion → ChineseAlt |
 
-v1.0.0 验收记录：`pytest -q` → **63 passed**；`tests/run_regression_checks.py` → **4/4 PASS**。v1.1.0 当前全量测试结果见上方“测试与构建”和发布说明。
+v1.0.0 验收记录：`pytest -q` → **63 passed**；`tests/run_regression_checks.py` → **4/4 PASS**。当前 v1.2.0 全量测试结果见上方“测试与构建”和发布说明。
 
 ## 已知边界
 
@@ -378,7 +422,7 @@ v1.0.0 验收记录：`pytest -q` → **63 passed**；`tests/run_regression_chec
 
 ---
 
-PZ Mod Manager 1.1.0 · PySide6 · 全程本地离线
+PZ Mod Manager 1.2.0 · PySide6 · 全程本地离线
 
 
 

@@ -425,6 +425,9 @@ class MainWindow(QMainWindow):
         self.export_drawer.saveManifestRequested.connect(
             lambda manifest_format: self._request_export("manifest", manifest_format)
         )
+        self.export_drawer.exportDefaultBackupRequested.connect(
+            lambda: self._request_export("default_backup")
+        )
         self.export_drawer.compareReferenceRequested.connect(
             self._on_compare_reference_requested
         )
@@ -1563,7 +1566,23 @@ class MainWindow(QMainWindow):
         if self._export_job:
             self._set_status("已有导出任务正在进行，请等待其完成后再试。", "info")
             return
-        if kind in ("server", "markdown", "json", "manifest") and not self.export_drawer.isVisible():
+        if kind in ("manifest", "default_backup"):
+            blockers = order_export_blockers(
+                self._analysis.sort_result, self._analysis.check_result
+            )
+            if blockers:
+                detail = "；".join(blockers[:2])
+                if len(blockers) > 2:
+                    detail += f"；等共 {len(blockers)} 项"
+                display = "单机纯 ID 清单" if kind == "manifest" else "default.txt 备份副本"
+                self._set_status(f"{display}暂不可导出：{detail}", "error")
+                self._show_error(
+                    f"{display}已锁定",
+                    "当前排序或诊断未通过导出校验，尚未写出任何文件。\n"
+                    "请先处理“冲突诊断”中的阻断项，或调整启用项后再试。\n\n" + detail,
+                )
+                return
+        if kind in ("server", "markdown", "json", "manifest", "default_backup") and not self.export_drawer.isVisible():
             self._toggle_export_drawer()
         if kind == "manifest" and manifest_format not in SINGLEPLAYER_MANIFEST_LABELS:
             self._set_status(f"未知的单机清单格式：{manifest_format}", "error")
@@ -1572,6 +1591,12 @@ class MainWindow(QMainWindow):
             "server": ("保存服务端配置片段（显式保存，仅 .txt）", "server-settings-snippet.txt", "服务端配置片段 (*.txt)", ".txt"),
             "markdown": ("导出 Markdown 诊断报告", "pz-mod-report.md", "Markdown 报告 (*.md)", ".md"),
             "json": ("导出 JSON 诊断报告", "pz-mod-report.json", "JSON 报告 (*.json)", ".json"),
+            "default_backup": (
+                "导出 default.txt 备份副本（仅另存为，不写入游戏目录）",
+                "default-backup.txt",
+                "default.txt 备份副本 (*.txt)",
+                ".txt",
+            ),
         }
         if kind == "manifest":
             manifest_names = {
@@ -1639,9 +1664,18 @@ class MainWindow(QMainWindow):
             "rules": "rules.json",
             "preset": "路径预设",
             "manifest": "单机纯 ID 清单",
+            "default_backup": "default.txt 备份副本",
         }
         label = labels.get(kind, "导出文件")
-        if kind == "manifest":
+        if kind == "default_backup":
+            label = "default.txt 备份副本"
+            message = (
+                f"已保存 default.txt 备份副本：\n{path}\n"
+                "结构：VERSION = 1 / mods / maps；mods 含当前启用且已排序的 MOD，"
+                "maps 含这些 MOD 的 media/maps 文件夹。\n"
+                "未写入或覆盖游戏目录中的 Zomboid\\mods\\default.txt。"
+            )
+        elif kind == "manifest":
             format_label = SINGLEPLAYER_MANIFEST_LABELS.get(manifest_format, manifest_format)
             format_hint = {
                 "newline": "每行一个 mod_id，先加载的在前。",
@@ -1664,7 +1698,7 @@ class MainWindow(QMainWindow):
             message = f"已保存 {label}：\n{path}"
         if self.export_drawer.isVisible():
             self.export_drawer.show_saved(message)
-        elif kind in ("markdown", "json", "server", "rules", "manifest"):
+        elif kind in ("markdown", "json", "server", "rules", "manifest", "default_backup"):
             self._refresh_export_drawer()
             self._position_export_drawer()
             self.export_drawer.show()
