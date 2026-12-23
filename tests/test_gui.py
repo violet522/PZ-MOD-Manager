@@ -1015,6 +1015,280 @@ class ManifestAndDiffUiTests(GuiFixture):
         window.close()
 
 
+class OrderSnapshotAndVersionUiTests(GuiFixture):
+    def _wait_order_state(self, window: MainWindow) -> None:
+        ok = _wait_until(
+            self.app,
+            lambda: not window._order_job
+            and not window._analysis_job
+            and not window._scan_job
+            and window._analysis is not None,
+            20.0,
+        )
+        self.assertTrue(ok, window.status_label.text())
+        _settle(self.app, 160)
+
+    def _make_window_without_cli_version(
+        self,
+        detected: dict[str, str],
+        *,
+        target_version: str | None = None,
+    ) -> MainWindow:
+        base = self.sample / "valid"
+        initial = {
+            "workshop": str(base / "workshop" / "108600"),
+            "local": str(base / "local" / "mods"),
+            "log_path": "",
+        }
+        if target_version is not None:
+            initial["target_version"] = target_version
+        with patch("ui.workers.autodetect_game_directories", return_value=detected):
+            window = MainWindow(initial_paths=initial)
+            window._ui_errors = []  # type: ignore[attr-defined]
+            window._show_error = lambda title, message: window._ui_errors.append((title, message))  # type: ignore[attr-defined]
+            window.show()
+            self.assertTrue(
+                _wait_until(
+                    self.app,
+                    lambda: window._bootstrap_ready and not window._bootstrap_job,
+                    6.0,
+                )
+            )
+        _settle(self.app, 80)
+        return window
+
+    def test_save_load_order_snapshot_restores_enabled_order_locks_and_ignored(self) -> None:
+        window = self.make_window("valid")
+        self.assertFalse(window.source_bar.save_order_button.isEnabled())
+        self.assertFalse(window.source_bar.load_order_button.isEnabled())
+        self.scan_window(window)
+        self.assertTrue(window.source_bar.save_order_button.isEnabled())
+        self.assertTrue(window.source_bar.load_order_button.isEnabled())
+        model = window.mod_model
+        by_id = {mod.mod_id: mod for mod in window._scan_result.mods}
+        expected_order = [
+            "CoreFramework",
+            "WeaponPack",
+            "MechanicsTweaks",
+            "ChineseAlt",
+            "MapExpansion",
+        ]
+
+        # 先停用 ChineseWeapons，测试启用集合也能被快照恢复。
+        weapons = by_id["ChineseWeapons"]
+        model.setData(
+            model.index(model.row_of_uid(weapons.uid), COL_ENABLED),
+            Qt.CheckState.Unchecked,
+            Qt.ItemDataRole.CheckStateRole,
+        )
+        self.wait_analysis(window)
+        self.assertFalse(model.is_enabled(weapons.uid))
+        # 把 ChineseAlt 拖到 MapExpansion 前：合法的手动顺序。
+        cn_uid = by_id["ChineseAlt"].uid
+        row = model.row_of_uid(cn_uid)
+        mime = model.mimeData([model.index(row, COL_MOD)])
+        self.assertIsNotNone(mime)
+        self.assertTrue(
+            model.dropMimeData(
+                mime, Qt.DropAction.MoveAction, 3, 0, QModelIndex()
+            )
+        )
+        self.wait_analysis(window)
+        self.assertTrue(window._analysis.sort_result.ok)
+        self.assertEqual(window._analysis.sort_result.order, expected_order)
+        # 锁定 ChineseAlt 与 MapExpansion；并保留一个诊断忽略 key。
+        model.toggle_lock(cn_uid)
+        map_uid = by_id["MapExpansion"].uid
+        model.toggle_lock(map_uid)
+        window._ignored_keys = ["demo-ignored-key"]
+        self.assertTrue(model.is_locked(cn_uid))
+        self.assertTrue(model.is_locked(map_uid))
+
+        snapshots = self.tmp / "order_snapshots"
+        snapshots.mkdir(exist_ok=True)
+        snapshot_path = snapshots / "my-order.json"
+        window._ask_save_path = lambda *_args: str(snapshot_path)
+        window.source_bar.save_order_button.click()
+        self.assertTrue(_wait_until(self.app, lambda: not window._export_job, 12.0))
+        _settle(self.app, 100)
+        saved = json.loads(snapshot_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            saved,
+            {
+                "schema": "pz-mod-order/1",
+                "target_version": "42.13.1",
+                "enabled_mod_ids": expected_order,
+                "locked_mod_ids": ["ChineseAlt", "MapExpansion"],
+                "ignored_keys": ["demo-ignored-key"],
+            },
+        )
+        self.assertIn("排序快照", window.status_label.text())
+        self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
+
+        # 重新扫描：恢复默认启用集合/自动顺序，并清空锁定与忽略。
+        self.scan_window(window)
+        self.assertTrue(model.is_enabled(weapons.uid))
+        self.assertEqual(
+            window._analysis.sort_result.order,
+            [
+                "CoreFramework",
+                "WeaponPack",
+                "MechanicsTweaks",
+                "MapExpansion",
+                "ChineseAlt",
+                "ChineseWeapons",
+            ],
+        )
+        self.assertEqual(window._locked_uids, [])
+        self.assertEqual(window._ignored_keys, [])
+
+        with patch(
+            "ui.main_window.QFileDialog.getOpenFileName",
+            return_value=(str(snapshot_path), "排序快照 (*.json)"),
+        ):
+            window.source_bar.load_order_button.click()
+        self._wait_order_state(window)
+        self.assertTrue(window._analysis.sort_result.ok)
+        self.assertEqual(window._analysis.sort_result.strategy, "manual")
+        expected_uids = [by_id[mod_id].uid for mod_id in expected_order]
+        self.assertEqual(model.enabled_uids_in_order(), expected_uids)
+        self.assertEqual(window._analysis.sort_result.order, expected_order)
+        self.assertFalse(model.is_enabled(weapons.uid))
+        self.assertEqual(window._locked_uids, [cn_uid, map_uid])
+        self.assertTrue(model.is_locked(cn_uid))
+        self.assertTrue(model.is_locked(map_uid))
+        self.assertFalse(model.is_locked(by_id["CoreFramework"].uid))
+        self.assertEqual(window._ignored_keys, ["demo-ignored-key"])
+        self.assertEqual(window._analysis.ignored_keys, ["demo-ignored-key"])
+        self.assertIn("已载入排序快照：恢复 5 个启用 MOD、2 个锁定项", window.status_label.text())
+        self.assertNotIn("温和跳过", window.status_label.text())
+        self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
+        self.assertTrue(window.source_bar.save_order_button.isEnabled())
+        self.assertTrue(window.source_bar.load_order_button.isEnabled())
+        window.close()
+
+    def test_load_order_snapshot_skips_missing_mods_with_gentle_notice(self) -> None:
+        window = self.make_window("valid")
+        self.scan_window(window)
+        snapshots = self.tmp / "order_snapshots"
+        snapshots.mkdir(exist_ok=True)
+        snapshot_path = snapshots / "with-missing.json"
+        snapshot = {
+            "schema": "pz-mod-order/1",
+            "target_version": "42.13.1",
+            # 大小写混合/小写用于验证大小写不敏感匹配；LegacyRemovedMod 不存在。
+            "enabled_mod_ids": [
+                "coreframework",
+                "LegacyRemovedMod",
+                "weaponpack",
+                "mechanicstweaks",
+                "mapexpansion",
+                "chinesealt",
+                "chineseweapons",
+            ],
+            "locked_mod_ids": ["weaponpack", "LegacyRemovedMod", "chinesealt"],
+            "ignored_keys": [],
+        }
+        snapshot_path.write_text(
+            json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        with patch(
+            "ui.main_window.QFileDialog.getOpenFileName",
+            return_value=(str(snapshot_path), "排序快照 (*.json)"),
+        ):
+            window.source_bar.load_order_button.click()
+        self._wait_order_state(window)
+        self.assertTrue(window._analysis.sort_result.ok)
+        by_id = {mod.mod_id: mod for mod in window._scan_result.mods}
+        by_uid = {mod.uid: mod for mod in window._scan_result.mods}
+        self.assertEqual(
+            [
+                by_uid[uid].mod_id
+                for uid in window.mod_model.enabled_uids_in_order()
+            ],
+            [
+                "CoreFramework",
+                "WeaponPack",
+                "MechanicsTweaks",
+                "MapExpansion",
+                "ChineseAlt",
+                "ChineseWeapons",
+            ],
+        )
+        self.assertEqual(
+            set(window._locked_uids),
+            {by_id["WeaponPack"].uid, by_id["ChineseAlt"].uid},
+        )
+        self.assertIn("已温和跳过当前未安装或不可用的 MOD（1）：LegacyRemovedMod", window.status_label.text())
+        self.assertIn("已载入排序快照：恢复 6 个启用 MOD、2 个锁定项", window.status_label.text())
+        self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
+        self.assertEqual(window.status_dot.property("tone"), "info")
+        window.close()
+
+    def test_bootstrap_auto_detects_version_but_cli_pin_wins(self) -> None:
+        base = self.sample / "valid"
+        detected = {
+            "workshop": str(base / "workshop" / "108600"),
+            "local": str(base / "local" / "mods"),
+            "logs": str(base / "local" / "mods"),
+            "zomboid_dir": str(base / "local" / "mods"),
+            "game_version": "41.78.16",
+            "game_version_source": "console.txt 启动日志头部",
+            "game_version_path": "C:/fake/Zomboid/console.txt",
+        }
+        window = self._make_window_without_cli_version(detected)
+        self.assertEqual(window.source_bar.target_version(), "41.78.16")
+        self.assertIn("自动识别版本 41.78.16", window.source_bar.version_hint.text())
+        self.assertIn("console.txt", window.source_bar.version_hint.text())
+        self.assertIn("游戏版本已自动探测", window.status_label.text())
+        self.assertIn("41.78.16", window.status_label.text())
+        self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
+        window.close()
+
+        pinned = self._make_window_without_cli_version(detected, target_version="42.13.1")
+        self.assertEqual(pinned.source_bar.target_version(), "42.13.1")
+        self.assertIn("保留 --version 指定的目标版本 42.13.1", pinned.status_label.text())
+        self.assertNotIn("自动识别版本 41.78.16", pinned.source_bar.version_hint.text())
+        self.assertEqual(pinned._ui_errors, [])  # type: ignore[attr-defined]
+        pinned.close()
+
+    def test_auto_detect_button_fills_version_and_failure_hint_is_silent(self) -> None:
+        base = self.sample / "valid"
+        detected_none = {
+            "workshop": str(base / "workshop" / "108600"),
+            "local": str(base / "local" / "mods"),
+            "logs": str(base / "local" / "mods"),
+            "zomboid_dir": str(base / "local" / "mods"),
+            "game_version": "",
+            "game_version_source": "",
+            "game_version_path": "",
+        }
+        window = self._make_window_without_cli_version(detected_none)
+        # 未探测到版本：保持默认值，不弹窗；仅在提示与状态栏说明。
+        self.assertEqual(window.source_bar.target_version(), "42.13.1")
+        self.assertIn("未自动识别版本，请手动确认", window.source_bar.version_hint.text())
+        self.assertIn("未自动识别游戏版本，请手动确认目标版本", window.status_label.text())
+        self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
+
+        detected = {
+            **detected_none,
+            "game_version": "41.78.16",
+            "game_version_source": "Zomboid/version.txt",
+            "game_version_path": "C:/fake/Zomboid/version.txt",
+        }
+        with patch("ui.main_window.autodetect_game_directories", return_value=detected):
+            window.source_bar.auto_detect_button.click()
+            self.assertTrue(_wait_until(self.app, lambda: not window._detect_job, 10.0))
+            _settle(self.app, 100)
+        self.assertEqual(window.source_bar.target_version(), "41.78.16")
+        self.assertIn("自动识别版本 41.78.16", window.source_bar.version_hint.text())
+        self.assertIn("已自动识别游戏版本 41.78.16", window.status_label.text())
+        self.assertIn("自动探测完成", window.status_label.text())
+        self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
+        window.close()
+
+
 class RulesDialogTests(GuiFixture):
     def test_edit_priorities_and_overrides_apply_in_memory_and_validate(self) -> None:
         dialog = RulesDialog(self.rules)

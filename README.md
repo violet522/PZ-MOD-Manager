@@ -1,6 +1,6 @@
 # PZ Mod Manager
 
-面向《僵尸毁灭工程》（Project Zomboid）的本地桌面工具：**MOD 冲突检查、依赖校验、智能分层排序、`console.txt` / `coop-console.txt` 报错解析、服务端配置片段导出、单机纯 ID 清单与 `default.txt` 备份导出、存档/参考清单 Diff**。仅使用 Python 3.10+ 与 PySide6（QtWidgets / QtCore / QtGui），没有 tkinter、PyQt、WebView 或网络请求。
+面向《僵尸毁灭工程》（Project Zomboid）的本地桌面工具：**MOD 冲突检查、依赖校验、智能分层排序、`console.txt` / `coop-console.txt` 报错解析、服务端配置片段导出、单机纯 ID 清单与 `default.txt` 备份导出、存档/参考清单 Diff、排序快照保存/恢复与游戏版本自动读取**。仅使用 Python 3.10+ 与 PySide6（QtWidgets / QtCore / QtGui），没有 tkinter、PyQt、WebView 或网络请求。
 
 ![模组与加载顺序](screenshots/01-mods-and-order.png)
 
@@ -10,13 +10,13 @@ GitHub 仓库：<https://github.com/violet522/PZ-MOD-Manager>
 
 ## 下载发布版（GitHub Releases）
 
-- [最新发布](https://github.com/violet522/PZ-MOD-Manager/releases/latest) · [v1.2.0 发布页](https://github.com/violet522/PZ-MOD-Manager/releases/tag/v1.2.0)
-- **推荐**：[PZModManager-windows-x64.zip](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.2.0/PZModManager-windows-x64.zip)（约 42.3 MB）。下载后**完整解压**，双击 `PZModManager\PZModManager.exe`；必须保留同级 `_internal` 文件夹。
-- [PZModManager.exe](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.2.0/PZModManager.exe)（约 1.9 MB）：仅用于更新已经解压的目录版主程序，**不能单独运行**；替换 EXE 后请保留原有 `_internal`。
-- [SHA256SUMS.txt](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.2.0/SHA256SUMS.txt)：发布资产校验值。PowerShell 可用 `Get-FileHash .\PZModManager-windows-x64.zip -Algorithm SHA256` 本地核对。
+- [最新发布](https://github.com/violet522/PZ-MOD-Manager/releases/latest) · [v1.3.0 发布页](https://github.com/violet522/PZ-MOD-Manager/releases/tag/v1.3.0)
+- **推荐**：[PZModManager-windows-x64.zip](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.3.0/PZModManager-windows-x64.zip)（约 42.3 MB）。下载后**完整解压**，双击 `PZModManager\PZModManager.exe`；必须保留同级 `_internal` 文件夹。
+- [PZModManager.exe](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.3.0/PZModManager.exe)（约 1.9 MB）：仅用于更新已经解压的目录版主程序，**不能单独运行**；替换 EXE 后请保留原有 `_internal`。
+- [SHA256SUMS.txt](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.3.0/SHA256SUMS.txt)：发布资产校验值。PowerShell 可用 `Get-FileHash .\PZModManager-windows-x64.zip -Algorithm SHA256` 本地核对。
 - 发布资产附在 GitHub Release 中，不提交到 Git 历史；`dist/`、`.venv/`、缓存与临时日志已写入 `.gitignore`，请勿从源码仓库直接寻找可执行文件。
 
-本版本发布说明见 [docs/RELEASE_NOTES_v1.2.0.md](docs/RELEASE_NOTES_v1.2.0.md)；历史版本见 [v1.1.0](docs/RELEASE_NOTES_v1.1.0.md) 与 [v1.0.0](docs/RELEASE_NOTES_v1.0.0.md)。
+本版本发布说明见 [docs/RELEASE_NOTES_v1.3.0.md](docs/RELEASE_NOTES_v1.3.0.md)；历史版本见 [v1.2.0](docs/RELEASE_NOTES_v1.2.0.md)、[v1.1.0](docs/RELEASE_NOTES_v1.1.0.md) 与 [v1.0.0](docs/RELEASE_NOTES_v1.0.0.md)。
 
 ## 源码运行（快速开始）
 
@@ -33,9 +33,9 @@ python -m venv .venv
 
 启动后：
 
-1. 顶部“工坊目录”填 Steam `steamapps\workshop\content\108600`，“本地 MOD 目录”填 `C:\Users\<你>\Zomboid\mods`；也可以点“自动探测”或“路径预设 ▾”。
-2. 选择目标版本（可输入任意 `41.x` / `42.x`，内置 `42.13.1` / `42.0.0` / `41.78.16` 快捷值），点 **扫描并检查**（`Ctrl+Enter`）。
-3. 在 **模组与排序** 页查看顺序、勾选/停用、拖动启用行、切换“锁定”、点“智能排序”；选中任一行可在右侧看硬约束与分层依据。
+1. 顶部“工坊目录”填 Steam `steamapps\workshop\content\108600`，“本地 MOD 目录”填 `C:\Users\<你>\Zomboid\mods`；也可以点“自动探测”或“路径预设 ▾”。启动与自动探测会只读识别本机游戏版本并填入目标版本，除非你通过 CLI `--version` 显式指定。
+2. 确认目标版本（可输入任意 `41.x` / `42.x`，内置 `42.13.1` / `42.0.0` / `41.78.16` 快捷值；自动识别失败时提示“未自动识别版本，请手动确认”），点 **扫描并检查**（`Ctrl+Enter`）。
+3. 在 **模组与排序** 页查看顺序、勾选/停用、拖动启用行、切换“锁定”、点“智能排序”；可用“保存排序”另存排序快照，“载入排序”从快照恢复启用/顺序/锁定并重新校验硬约束。选中任一行可在右侧看硬约束与分层依据。
 4. 在 **冲突诊断** 页按 ERROR / WARNING / INFO 筛选或搜索；可“忽略此项”或“定位 MOD”。
 5. 在 **日志诊断** 页选择 Zomboid 目录（或其下的 `logs`）或单个日志文件，点“解析日志”，选中的报错会展示完整堆栈与可能相关的 MOD。
 6. 顶部 **导出中心**（`Ctrl+E`）打开右侧抽屉（可滚动）：复制服务端片段、导出单机纯 ID 清单（换行 / `;` / `,`）、**导出 `default.txt` 备份副本**（仅另存为）、打开“对比现有清单 / 存档…”，或显式导出 Markdown / JSON 报告与规则文件。
@@ -63,6 +63,8 @@ python main.py --workshop ".\sample_data\valid\workshop\108600" --local ".\sampl
 | ![规则对话框](screenshots/06-rules-dialog.png) | |
 | **单机纯 ID 清单（可滚动导出抽屉）** | **参考清单 / 存档 Diff 弹窗** |
 | ![单机纯 ID 清单](screenshots/07-singleplayer-manifest.png) | ![清单对比](screenshots/09-diff-dialog.png) |
+| **排序快照按钮 + 自动识别游戏版本** | |
+| ![排序快照与自动版本](screenshots/10-order-snapshot-and-version.png) | |
 
 截图是在 Windows 原生平台用 Qt 直接抓取的，不是浏览器或 WebView。
 
@@ -190,6 +192,7 @@ MyMod/
 | JSON 报告 | `pz-mod-report.json` | `pz-mod-manager-report/1` schema：完整堆栈、约束、文件哈希详情、忽略组、报告时间等。 |
 | 当前规则 | `rules.json` | 把内存中的层 priority 与 manual_overrides 显式写出；保存到源文件同路径才清除“内存已修改”。 |
 | 路径预设 | `pz-mod-manager-preset.json` | 工坊、本地目录、目标版本、日志位置；相对路径按预设文件所在目录解析。 |
+| 排序快照 | `pz-mod-order.json` | `pz-mod-order/1` schema：保存时的目标版本、按界面顺序排列的已启用 `mod_id`、被锁定的 `mod_id` 与已忽略诊断 `group_key`；不写入游戏 MOD、存档或路径预设。 |
 
 只读安全是硬编码行为，不只是提示：
 
@@ -267,6 +270,48 @@ MyMod/
   - 保存成功后抽屉底部显示完整保存路径、结构提示与“未写入或覆盖游戏目录中的 default.txt”说明。
 - 校验口径与 `Mods=` 完全一致：硬约束失败（循环依赖、缺前置等）或仍有未忽略的阻断性 ERROR 时，按钮禁用；直接调用导出入口会在弹出另存为之前显示阻断原因，Worker 还会重检并在写盘前拒绝。明确忽略互斥 ERROR 且硬约束有效后可正常导出。
 
+## 排序快照与自动版本读取（v1.3.0）
+
+### 保存 / 载入现有排序
+
+- 顶部工具栏、路径预设旁新增 **“保存排序”** 与 **“载入排序”** 按钮（扫描并分析完成前禁用，不改变现有路径预设 schema）。选择独立的排序快照 JSON，默认文件名 `pz-mod-order.json`。
+- 快照 schema 为 `pz-mod-order/1`，保存内容严格包含：
+
+  ```json
+  {
+    "schema": "pz-mod-order/1",
+    "target_version": "42.13.1",
+    "enabled_mod_ids": ["CoreFramework", "WeaponPack", "MechanicsTweaks"],
+    "locked_mod_ids": ["ChineseAlt"],
+    "ignored_keys": ["..."]
+  }
+  ```
+
+  - `enabled_mod_ids`：按当前界面中的启用顺序（先加载的在前），包含所有已启用模组（重复 `mod_id` 安装副本按出现次数保留；没有启用项时为空数组）；
+  - `locked_mod_ids`：当前被锁定且在启用列表中的 `mod_id`，按界面顺序；
+  - `ignored_keys`：当前已忽略诊断的 `group_key` 列表（无则空数组）；
+  - `target_version`：保存时顶栏的目标版本（经 `normalize_version_text()` 规范化）。
+- **载入**：
+  - 通过“打开文件”显式选择快照，读取在后台 `load_order_snapshot_task`（`TaskManager`）执行；必须先有当前扫描结果，并等待正在进行的扫描/分析结束。
+  - 按 `mod_id` **大小写不敏感**匹配当前扫描结果中的可启用模组（同一 ID 的多个副本按顺序逐个映射）；恢复启用集合、界面顺序、锁定状态与 `ignored_keys`，然后触发一次 `reanalysis_task(mode="manual", base_order_uids=快照顺序, locked_uids=锁定项)`，在后台重新验证全部硬约束。顺序若违反约束，界面保留快照顺序但明确显示硬约束错误与导出锁定。
+  - 快照中有、当前未安装/不可用的 MOD：**温和跳过**，不崩溃、不弹错误框；状态栏显示“已温和跳过当前未安装或不可用的 MOD（N）：…”，其余项继续恢复。
+  - 快照目标版本与当前不同：不改动当前目标版本，但给出警告并在状态中提示核对硬约束与 B42 分层；锁定项不在快照启用列表等异常也会温和提示并忽略。
+  - 快照保存的是“状态”，不替代硬约束校验；即使保存时当前排序有错误也允许保存（保存提示会说明），载入后仍会重新验证。
+- 只读：保存/载入都只经用户显式选择的快照 JSON；导出写盘在后台 Worker，沿用 `ensure_safe_destination()` 拒绝 `.ini`、实时日志文件名与 MOD/工坊/本地 mods 根目录，不修改游戏本体、存档或路径预设。载入只读取快照文件，不写任何文件。
+
+### 自动读取游戏版本号
+
+- 程序启动（`bootstrap_task`）与点击 **“自动探测”** 时，在后台只读调用 `autodetect_game_directories()` → `autodetect_game_version()`，支持：
+
+  1. **安装目录版本标识**：Steam 游戏安装目录（`steamapps/common/ProjectZomboid`）的 `version.txt` / `version` / `gameversion.txt` / `game-version.txt` / `buildversion.txt` / `ProjectZomboid64.json` / `ProjectZomboid.json`，以及用户 `Zomboid/version.txt`（B42 常见）；
+  2. **启动日志头部**：用户 Zomboid 目录（含 `Logs`）或用户当前日志输入框指定的 `console.txt` / `coop-console.txt`，只读取头部（最多 128 KB）；识别 `version=41.78.16 demo=false`、`version=42.13.1`、`version = b42.13.1` 等常见格式，忽略 Java 版本/构建号等无关数字；
+  3. **Steam `appmanifest_108600.acf`**：仅辅助——用 `installdir` 定位安装目录，或读取其中显式的 `version` / `gameversion` / `game_version` / `buildversion` 字段；**不把 `buildid` 当作游戏版本**，解析不到就静默跳过。
+
+  - 所有候选都经 `normalize_version_text()` 校验并只接受 40–42 主版本；失败静默回退到当前默认目标版本，不弹窗；目标版本提示变为“未自动识别版本，请手动确认”，状态栏说明“未自动识别游戏版本，请手动确认目标版本”。
+  - 若未通过 CLI `--version` 显式指定版本，启动自动识别成功时直接把版本填入目标版本下拉框，提示与状态栏显示来源；点击“自动探测”同样会更新版本输入框。
+  - 若 CLI 给了 `--version`，则始终保留该版本，不被自动识别覆盖（状态栏注明“保留 --version 指定的目标版本”）。
+  - 读取顺序（找到即返回）：显式日志输入框 → 用户 `Zomboid/version.txt` → 用户日志头部 → 安装目录标记 → appmanifest 显式字段；全程只读、失败不抛错。
+
 ## 规则文件与默认值
 
 原始规则的关键内容（保持未改动）：
@@ -309,12 +354,13 @@ pz_mod_manager/
 ├── core/
 │   ├── __init__.py
 │   ├── models.py          # RulesConfig、ModInfo、FileInfo、ConflictIssue、SortResult、LogIssue 等
-│   ├── scanner.py         # 探测/扫描 108600 与本地 mods、mod.info、文件清单与 SHA-256、B42 选层
+│   ├── scanner.py         # 探测/扫描 108600 与本地 mods、mod.info、文件清单与 SHA-256、B42 选层、只读版本识别
 │   ├── checker.py         # 依赖、缺失/停用目标、手动覆盖、循环、互斥、覆盖、地图重叠
 │   ├── sorter.py          # 硬约束图、分层评分、Kahn/最小堆、锁定下标、手动顺序验证
 │   ├── log_parser.py      # 两条日志解析、堆栈分组、反查、摘要
 │   ├── exporter.py        # Mods=/WorkshopItems=、单机纯 ID 清单、default.txt 备份、Markdown/JSON、rules、预设、只读保护、原子写
-│   └── reference.py       # 参考清单解析（报告/JSON/TXT/INI）与新增/移除/顺序变化 Diff、Markdown 摘要
+│   ├── reference.py       # 参考清单解析（报告/JSON/TXT/INI）与新增/移除/顺序变化 Diff、Markdown 摘要
+│   └── order_snapshot.py  # pz-mod-order/1 保存/载入、mod_id 大小写不敏感映射、缺失跳过与手动校验输入
 ├── ui/
 │   ├── __init__.py
 │   ├── main_window.py     # 顶栏/路径栏/三页 Tab/悬浮导出抽屉/后台任务整合
@@ -335,6 +381,8 @@ pz_mod_manager/
 │   ├── test_gui.py
 │   ├── test_main_entry.py     # 冻结规则优先级、Qt 参数、字体回退
 │   ├── test_manifest_diff.py   # 单机清单顺序/阻断、default.txt 备份结构与保护、Diff 解析/分类测试
+│   ├── test_order_snapshot.py  # 排序快照 schema/映射/缺失跳过/路径保护/Worker 读写
+│   ├── test_version_detection.py  # console/coop/version.txt/安装目录/appmanifest 版本读取
 │   ├── test_regression_checks.py
 │   └── run_regression_checks.py  # 四项 Mock 回归命令行入口
 ├── sample_data/           # 已生成的演示数据
@@ -348,6 +396,8 @@ pz_mod_manager/
 ├── docs/SHA256SUMS-v1.1.0.txt    # v1.1.0 ZIP / EXE 的 SHA-256
 ├── docs/RELEASE_NOTES_v1.2.0.md  # v1.2.0 发布说明与校验值
 ├── docs/SHA256SUMS-v1.2.0.txt    # v1.2.0 ZIP / EXE 的 SHA-256
+├── docs/RELEASE_NOTES_v1.3.0.md  # v1.3.0 发布说明与校验值
+├── docs/SHA256SUMS-v1.3.0.txt    # v1.3.0 ZIP / EXE 的 SHA-256
 └── docs/regression_results.json  # 最近一次 4/4 Mock 回归结果
 ```
 
@@ -369,7 +419,13 @@ pz_mod_manager/
 .\.venv\Scripts\pyinstaller.exe --noconfirm --clean --distpath dist --workpath build\_pyinstaller build\pz_mod_manager.spec
 ```
 
-测试覆盖 **82 个用例**：v1.1.0 的 76 项之外，v1.2.0 新增 6 项覆盖 `default.txt` 标准结构（`VERSION = 1,` / `mods` / `maps`）、`mods` 顺序严格等于 `SortResult.order`、`maps` 按加载顺序去重、无地图时区块仍保留、Worker 写出、循环依赖/缺前置/阻断 ERROR 下的锁定与忽略后的放行、拒绝任何 `Zomboid/mods/default.txt` 目标（包括真实默认路径判断但不尝试写入）、MOD 根目录/`.ini` 保护，以及界面仅弹一次另存为、显式保存路径/提示和无效排序拦截。
+测试覆盖 **97 个用例**：v1.2.0 的 82 项之外，v1.3.0 新增 15 项，覆盖排序快照 schema/校验/JSON 往返、大小写不敏感映射、重复 ID 按出现次数映射、缺失 MOD 温和跳过、锁定/忽略恢复、目标版本不一致警告、Worker 保存/载入与只读路径保护，以及 GUI 的“保存排序/载入排序”真实按钮流程、重新扫描后完整恢复、缺失跳过提示、CLI `--version` 固定、启动自动识别版本、自动探测更新版本与失败静默提示。`tests/test_version_detection.py` 覆盖 console/coop-console 头部、用户 `version.txt`、安装目录标记、appmanifest 辅助（buildid 不误读）、无关/非法版本跳过与畸形文件不抛错。
+
+## v1.3.0 新增功能摘要（2026-12-23）
+
+1. **排序快照**：新增 `core/order_snapshot.py`（schema `pz-mod-order/1`、`build_order_snapshot()`、`load_order_snapshot_file()`、`export_order_snapshot_file()`、`apply_order_snapshot()`）；`ui/workers.py` 新增 `load_order_snapshot_task` 与 `export_task(kind="order_snapshot")`；`ui/widgets/source_bar.py` 在路径预设旁新增“保存排序”“载入排序”按钮；`ui/main_window.py` 接入显式另存/打开文件、缺失 MOD 温和跳过提示、锁定/忽略恢复与后台 `reanalysis_task(mode="manual")` 重新校验。
+2. **自动读取游戏版本**：`core/scanner.py` 新增 `autodetect_game_version()`，并让 `autodetect_game_directories()` 返回 `game_version` / `game_version_source` / `game_version_path`；读取用户 `version.txt`、安装目录版本标记、`console.txt` / `coop-console.txt` 头部（只用头部 128 KB）与 `appmanifest_108600.acf` 辅助（buildid 不当作版本）；所有结果经 `normalize_version_text()` 校验。`bootstrap_task` 与“自动探测”后台任务接入；未通过 CLI `--version` 指定时自动填入目标版本，失败静默回退并提示“未自动识别版本，请手动确认”，CLI 显式版本始终优先。
+3. **界面与文档**：SourceBar 新增版本探测提示与两个排序按钮；“自动探测”会更新版本输入框；新增截图 `10-order-snapshot-and-version.png`；README/架构文档/发布说明与测试说明同步更新。
 
 ## v1.2.0 新增功能摘要（2026-12-23）
 
@@ -382,8 +438,8 @@ pz_mod_manager/
 
 - 旧版 onefile 在受限的 Windows 临时目录策略下，由 PyInstaller 引导器报 `Could not create temporary directory!`，应用代码当时尚未开始执行。现在 spec 已改为 **onedir**：`PZModManager.exe` 与 `_internal/` 一起分发，启动时无需解压到系统临时目录。
 - **规则加载已在打包版实测**：v1.0.0 曾在 `dist\PZModManager\rules.json` 放一份版本为 `1.0-external-priority-check`、framework priority=7 的临时外部规则后启动 EXE，界面 `rulesHint` 显示该外部版本并正常完成示例扫描；删除外部文件后再次启动，界面回退显示内置 `规则 v1.0`。该加载逻辑在后续版本未改动，临时外部规则已移除。
-- **v1.2.0 打包版实测**：已用 Windows 原生桌面启动最终 `dist\PZModManager\PZModManager.exe`（页脚显示 `PZ Mod Manager 1.2.0 · PySide6`），通过打包界面的路径输入与“扫描并检查”按钮完成只读扫描（状态栏：“扫描完成：发现 6 个 MOD，共 8 个待检文件。”）；打开导出中心后，可访问性树确认 **“导出 default.txt 备份副本…”** 按钮存在且可用，提示为“另存为备份副本（VERSION / mods / maps），不会覆盖游戏目录的原始 default.txt。”，同时可见 v1.1.0 的单机清单格式下拉与预览。关闭窗口后进程正常退出。
-- **发布包清理**：已删除构建/启动验证残留的 `debug.log`；最终 v1.2.0 目录版 160 个文件、约 108.3 MB（exe 本体 1,926,499 B，其余为 `_internal` 中的 Qt/Python 运行库与内置 `rules.json`）；最终 ZIP 160 个文件条目、44,347,785 B（约 42.3 MB），CRC 校验通过。ZIP 与发布目录中均无 `debug.log`、`__pycache__`、`.pytest_cache`、测试、示例数据、截图、文档、spec 或 `.venv`。
+- **v1.3.0 打包版实测**：已用 Windows 原生桌面启动最终 `dist\PZModManager\PZModManager.exe`（页脚显示 `PZ Mod Manager 1.3.0 · PySide6`）。本机未安装/未找到 PZ 版本标记时，启动后版本提示为“未自动识别版本，请手动确认”，状态栏显示“环境已就绪：规则已加载，路径已自动探测；未自动识别游戏版本，请手动确认目标版本。点击“扫描并检查”开始。”，无弹窗；初始“保存排序”“载入排序”按钮禁用，完成示例只读扫描（6 个 MOD / 8 个待检文件）后两者启用。关闭窗口后进程正常退出。
+- **发布包清理**：已删除构建/启动验证残留的 `debug.log`；最终 v1.3.0 目录版 160 个文件、约 108.3 MB（exe 本体 1,944,747 B，其余为 `_internal` 中的 Qt/Python 运行库与内置 `rules.json`）；最终 ZIP 160 个文件条目、44,366,041 B（约 42.3 MB），CRC 校验通过。ZIP 与发布目录中均无 `debug.log`、`__pycache__`、`.pytest_cache`、测试、示例数据、截图、文档、spec 或 `.venv`。
 - `debug.log` 是当前系统输入法（搜狗 IME）在窗口获得焦点时写入启动目录的第三方诊断日志，不是本程序生成，也不参与运行；若你本机再次启动后它出现在 `dist\PZModManager\`，重新压缩前删除即可，不要把它当作发布文件。
 - `build/pz_mod_manager.spec` 只定义 onedir 构建；不再分发会触发临时目录解压问题的 onefile exe。修改代码后按上面的 PyInstaller 命令重建，再整体分发 `dist/PZModManager/` 文件夹或重新压缩。
 
@@ -409,7 +465,7 @@ pz_mod_manager/
 | 高风险文件覆盖 + `translate/` 不误报 | PASS | `issues` 的 `media/lua/server/items/distributions.lua` 报 ERROR（ConflictCoreA / NeedsMissing / ConflictCoreB）；`valid` 的 3 个模组共享原始翻译路径，但待检清单 0、翻译类 FILE_OVERWRITE 0 |
 | 锁定后智能排序 | PASS | 手动把 ChineseAlt 移到 MapExpansion 前；锁定 ChineseAlt 后智能排序保持其在第 4 位（`locked_ids=['ChineseAlt']`）；解锁后恢复 MapExpansion → ChineseAlt |
 
-v1.0.0 验收记录：`pytest -q` → **63 passed**；`tests/run_regression_checks.py` → **4/4 PASS**。当前 v1.2.0 全量测试结果见上方“测试与构建”和发布说明。
+v1.0.0 验收记录：`pytest -q` → **63 passed**；`tests/run_regression_checks.py` → **4/4 PASS**。当前 v1.3.0 全量测试结果见上方“测试与构建”和发布说明。
 
 ## 已知边界
 
@@ -422,7 +478,7 @@ v1.0.0 验收记录：`pytest -q` → **63 passed**；`tests/run_regression_chec
 
 ---
 
-PZ Mod Manager 1.2.0 · PySide6 · 全程本地离线
+PZ Mod Manager 1.3.0 · PySide6 · 全程本地离线
 
 
 

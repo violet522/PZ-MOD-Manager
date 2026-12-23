@@ -25,6 +25,8 @@ class SourceBar(QFrame):
     autoDetectRequested = Signal()
     loadPresetRequested = Signal()
     savePresetRequested = Signal()
+    saveOrderRequested = Signal()
+    loadOrderRequested = Signal()
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -72,9 +74,13 @@ class SourceBar(QFrame):
         self.version_combo.setToolTip("可输入任意 41.x / 42.x 版本号。B42 使用 common + 不高于目标的最高版本层。")
         self.version_combo.lineEdit().setPlaceholderText("42.13.1")
         controls.addWidget(self.version_combo)
-        version_hint = QLabel("B42 自动选层：common + 不高于目标的最高版本层")
-        version_hint.setObjectName("versionHint")
-        controls.addWidget(version_hint)
+        self.version_hint = QLabel("B42 自动选层：common + 不高于目标的最高版本层")
+        self.version_hint.setObjectName("versionHint")
+        self.version_hint.setToolTip(
+            "B42 自动选层：common + 不高于目标的最高版本层。\n"
+            "启动/自动探测会只读读取本机游戏版本；可用 --version 固定目标版本。"
+        )
+        controls.addWidget(self.version_hint)
         controls.addStretch(1)
 
         self.auto_detect_button = QPushButton("自动探测")
@@ -97,6 +103,31 @@ class SourceBar(QFrame):
         preset_menu.addAction(save_action)
         self.preset_button.setMenu(preset_menu)
         controls.addWidget(self.preset_button)
+
+        self.save_order_button = QPushButton("保存排序")
+        self.save_order_button.setObjectName("ghostButton")
+        self.save_order_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.save_order_button.setEnabled(False)
+        self.save_order_button.setToolTip(
+            "把当前启用顺序、锁定项、忽略项与目标版本另存为排序快照 pz-mod-order.json；\n"
+            "只写入你显式选择的位置，不修改游戏 MOD、存档或路径预设。"
+        )
+        self.save_order_button.clicked.connect(
+            lambda _checked=False: self.saveOrderRequested.emit()
+        )
+        controls.addWidget(self.save_order_button)
+        self.load_order_button = QPushButton("载入排序")
+        self.load_order_button.setObjectName("ghostButton")
+        self.load_order_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.load_order_button.setEnabled(False)
+        self.load_order_button.setToolTip(
+            "打开排序快照 JSON，按 mod_id 大小写不敏感匹配当前扫描结果；\n"
+            "恢复启用/顺序/锁定状态并后台重新校验硬约束。未安装的模组会温和跳过。"
+        )
+        self.load_order_button.clicked.connect(
+            lambda _checked=False: self.loadOrderRequested.emit()
+        )
+        controls.addWidget(self.load_order_button)
 
         self.scan_button = QPushButton("扫描并检查")
         self.scan_button.setObjectName("accentButton")
@@ -162,12 +193,19 @@ class SourceBar(QFrame):
     def set_rules_hint(self, text: str) -> None:
         self.rules_hint.setText(text)
 
+    def set_version_hint(self, text: str, tooltip: str = "") -> None:
+        self.version_hint.setText(text)
+        if tooltip:
+            self.version_hint.setToolTip(tooltip)
+
     def set_scan_running(self, running: bool) -> None:
         self.scan_button.setEnabled(not running)
         self.scan_button.setText("后台扫描中…" if running else "扫描并检查")
         for widget in (
             self.auto_detect_button,
             self.preset_button,
+            self.save_order_button,
+            self.load_order_button,
             self.workshop_browse_button,
             self.local_browse_button,
         ):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 from dataclasses import dataclass
@@ -49,6 +50,18 @@ _SCALAR_META_ALIASES = {
     "mod_version": "version",
 }
 _TARGET_DEFAULT_VERSION = "42.13.1"
+_VERSION_MAJORS = {40, 41, 42}
+_LOG_VERSION_RE = re.compile(
+    r"(?i)\bversion(?:number)?\s*[:=]\s*(?:IWBUMS\s*[-–—]\s*)?(?:[vVbB]\s*)?"
+    r"(\d+(?:\.\d+){1,3})\b"
+)
+_MARKER_VERSION_RE = re.compile(
+    r"(?i)\b(?:version|gameversion|game_version|buildversion|build_version)\b"
+    r"\s*[\"']?\s*[:=]\s*[\"']?(?:[vVbB]\s*)?(\d+(?:\.\d+){1,3})\b"
+)
+_PLAIN_VERSION_RE = re.compile(
+    r"(?<![0-9A-Za-z.])(4[0-2](?:\.\d+){1,3})(?![0-9A-Za-z.])"
+)
 
 
 @dataclass
@@ -728,18 +741,20 @@ def scan_mods(
     )
 
 
-def _steam_workshop_candidates(home: Path) -> list[Path]:
-    candidates: list[Path] = []
+def _steam_library_roots(home: Path, *, include_global_env: bool = True) -> list[Path]:
+    """尽力列出 Steam 库根（标准 Steam 目录 + libraryfolders.vdf）。"""
     steam_roots: list[Path] = []
-    for env_name in ("ProgramFiles(x86)", "ProgramFiles"):
-        env_value = os.environ.get(env_name)
-        if env_value:
-            steam_roots.append(Path(env_value) / "Steam")
+    if include_global_env:
+        for env_name in ("ProgramFiles(x86)", "ProgramFiles"):
+            env_value = os.environ.get(env_name)
+            if env_value:
+                steam_roots.append(Path(env_value) / "Steam")
     steam_roots.extend(
         [
             home / ".steam" / "steam",
             home / ".local" / "share" / "Steam",
             home / "Library" / "Application Support" / "Steam",
+            home / "Steam",
         ]
     )
     library_roots: list[Path] = []
@@ -758,6 +773,12 @@ def _steam_workshop_candidates(home: Path) -> list[Path]:
                 library = Path(raw)
                 if library not in library_roots:
                     library_roots.append(library)
+    return library_roots
+
+
+def _steam_workshop_candidates(home: Path) -> list[Path]:
+    candidates: list[Path] = []
+    library_roots = _steam_library_roots(home)
     for library in library_roots:
         candidate = library / "steamapps" / "workshop" / "content" / "108600"
         if candidate not in candidates:
@@ -765,8 +786,278 @@ def _steam_workshop_candidates(home: Path) -> list[Path]:
     return candidates
 
 
-def autodetect_game_directories(home: str | os.PathLike[str] | None = None) -> dict[str, str]:
-    """尽力探测本机工坊、本地 mods 与默认日志目录；找不到时返回空工坊路径。"""
+def _decode_text_prefix(raw: bytes) -> str:
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", errors="replace")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("cp1252", errors="replace")
+
+
+def _read_text_prefix(path: Path, limit: int = 131072) -> str:
+    """只读文件头部（日志可能很大）；失败返回空字符串，不向外抛错。"""
+    try:
+        with path.open("rb") as stream:
+            return _decode_text_prefix(stream.read(limit))
+    except OSError:
+        return ""
+
+
+def _normalize_detected_version(raw: str) -> str:
+    try:
+        normalized = normalize_version_text(raw)
+    except (TypeError, ValueError):
+        return ""
+    major = normalized.split(".", 1)[0]
+    if major.isdigit() and int(major) in _VERSION_MAJORS:
+        return normalized
+    return ""
+
+
+def _detect_version_from_log_text(text: str) -> str:
+    """从 console/coop-console 头部匹配 ``version=41.78.16`` 等常见行。"""
+    for match in _LOG_VERSION_RE.finditer(text):
+        normalized = _normalize_detected_version(match.group(1))
+        if normalized:
+            return normalized
+    return ""
+
+
+def _json_version_value(value: Any, depth: int = 0) -> str:
+    if depth > 4:
+        return ""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key.casefold() in {
+                "version",
+                "gameversion",
+                "game_version",
+                "buildversion",
+                "build_version",
+            } and isinstance(item, (str, int, float)):
+                normalized = _normalize_detected_version(str(item))
+                if normalized:
+                    return normalized
+        for item in value.values():
+            found = _json_version_value(item, depth + 1)
+            if found:
+                return found
+    elif isinstance(value, list):
+        for item in value:
+            found = _json_version_value(item, depth + 1)
+            if found:
+                return found
+    return ""
+
+
+def _detect_version_from_marker_text(text: str, *, json_only: bool = False) -> str:
+    cleaned = text.replace("\ufeff", "").strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith(("{", "[")):
+        try:
+            data = json.loads(cleaned)
+        except json.JSONDecodeError:
+            if json_only:
+                return ""
+        else:
+            found = _json_version_value(data)
+            if found:
+                return found
+            if json_only:
+                return ""
+    for match in _MARKER_VERSION_RE.finditer(cleaned):
+        normalized = _normalize_detected_version(match.group(1))
+        if normalized:
+            return normalized
+    if json_only:
+        return ""
+    match = _PLAIN_VERSION_RE.search(cleaned)
+    if match:
+        return _normalize_detected_version(match.group(1))
+    return ""
+
+
+def _acf_values(text: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for key, value in re.findall(r'"([^"]+)"\s+"([^"]*)"', text):
+        values.setdefault(key.casefold(), value)
+    return values
+
+
+def _user_zomboid_dirs(home: Path) -> list[Path]:
+    return [
+        home / "Zomboid",
+        home / "Library" / "Application Support" / "Zomboid",
+        home / ".zomboid",
+    ]
+
+
+def autodetect_game_version(
+    home: str | os.PathLike[str] | None = None,
+    *,
+    log_path: str = "",
+    install_roots: list[str | os.PathLike[str]] | None = None,
+) -> dict[str, str]:
+    """只读探测本机 Project Zomboid 版本号；失败返回空字段，不抛异常。
+
+    读取顺序（找到即返回）：
+    1. 显式给出的日志文件/目录（如当前日志输入框）的头部；
+    2. 用户 Zomboid 目录的 ``version.txt``（Build 42 玩家目录常见）；
+    3. 用户 Zomboid 目录下 ``console.txt`` / ``coop-console.txt``（含 Logs 子目录）头部；
+    4. Steam 游戏安装目录的版本标记（version.txt、ProjectZomboid64.json 等）；
+    5. Steam ``appmanifest_108600.acf`` 中显式可解析的版本字段（buildid 不当作版本）。
+
+    ``appmanifest_108600.acf`` 的 ``installdir`` 也会辅助定位安装目录。所有候选
+    最后都经 ``normalize_version_text()`` 校验，仅接受 40–42 主版本。
+    """
+    explicit_home = home is not None
+    home_path = Path(home).expanduser() if explicit_home else Path.home()
+    library_roots = _steam_library_roots(
+        home_path, include_global_env=not explicit_home
+    )
+
+    # 1) 显式日志文件/目录
+    if str(log_path).strip():
+        explicit = Path(log_path).expanduser()
+        log_candidates: list[Path] = []
+        if explicit.is_file():
+            log_candidates.append(explicit)
+        elif explicit.is_dir():
+            for name in ("console.txt", "coop-console.txt"):
+                log_candidates.append(explicit / name)
+            for name in ("console.txt", "coop-console.txt"):
+                log_candidates.append(explicit / "Logs" / name)
+        for candidate in log_candidates:
+            version = _detect_version_from_log_text(_read_text_prefix(candidate))
+            if version:
+                return {
+                    "version": version,
+                    "source": f"{candidate.name} 启动日志头部",
+                    "source_path": str(candidate),
+                }
+
+    data_dirs = _user_zomboid_dirs(home_path)
+
+    # 2) 用户目录 version.txt（Build 42 常见）
+    for data_dir in data_dirs:
+        for name in ("version.txt", "game-version.txt"):
+            candidate = data_dir / name
+            if not candidate.is_file():
+                continue
+            version = _detect_version_from_marker_text(
+                _read_text_prefix(candidate, 16384)
+            )
+            if version:
+                return {
+                    "version": version,
+                    "source": f"{data_dir.name}/{name}",
+                    "source_path": str(candidate),
+                }
+
+    # 3) 用户目录的 console.txt / coop-console.txt 头部
+    for data_dir in data_dirs:
+        for relative in (
+            "console.txt",
+            "coop-console.txt",
+            "Logs/console.txt",
+            "Logs/coop-console.txt",
+        ):
+            candidate = data_dir / relative
+            if not candidate.is_file():
+                continue
+            version = _detect_version_from_log_text(_read_text_prefix(candidate))
+            if version:
+                return {
+                    "version": version,
+                    "source": f"{candidate.name} 启动日志头部",
+                    "source_path": str(candidate),
+                }
+
+    # 4) Steam 安装目录（appmanifest 的 installdir 与显式 version 字段仅作辅助）
+    install_candidates: list[Path] = []
+    manifest_version: tuple[str, Path] | None = None
+    if install_roots is not None:
+        for raw_root in install_roots:
+            path = Path(raw_root).expanduser()
+            if path not in install_candidates:
+                install_candidates.append(path)
+    else:
+        for library in library_roots:
+            manifest = library / "steamapps" / "appmanifest_108600.acf"
+            if not manifest.is_file():
+                continue
+            values = _acf_values(_read_text_prefix(manifest, 65536))
+            install_dir = values.get("installdir", "").strip()
+            if install_dir:
+                candidate = library / "steamapps" / "common" / install_dir
+                if candidate not in install_candidates:
+                    install_candidates.append(candidate)
+            if manifest_version is None:
+                for key in ("version", "gameversion", "game_version", "buildversion"):
+                    version = _normalize_detected_version(values.get(key, ""))
+                    if version:
+                        manifest_version = (version, manifest)
+                        break
+        for library in library_roots:
+            candidate = library / "steamapps" / "common" / "ProjectZomboid"
+            if candidate not in install_candidates:
+                install_candidates.append(candidate)
+        if not explicit_home:
+            for candidate in (
+                Path("C:/Program Files (x86)/Steam/steamapps/common/ProjectZomboid"),
+                Path("C:/Program Files/Steam/steamapps/common/ProjectZomboid"),
+                Path("D:/SteamLibrary/steamapps/common/ProjectZomboid"),
+                Path("E:/SteamLibrary/steamapps/common/ProjectZomboid"),
+            ):
+                if candidate not in install_candidates:
+                    install_candidates.append(candidate)
+
+    for install_root in install_candidates:
+        if not install_root.is_dir():
+            continue
+        for name in (
+            "version.txt",
+            "version",
+            "gameversion.txt",
+            "game-version.txt",
+            "buildversion.txt",
+            "ProjectZomboid64.json",
+            "ProjectZomboid.json",
+        ):
+            candidate = install_root / name
+            if not candidate.is_file():
+                continue
+            version = _detect_version_from_marker_text(
+                _read_text_prefix(candidate, 32768),
+                json_only=candidate.suffix.casefold() == ".json",
+            )
+            if version:
+                return {
+                    "version": version,
+                    "source": f"{install_root.name}/{name}",
+                    "source_path": str(candidate),
+                }
+
+    # 5) appmanifest 显式版本字段（没有则跳过；绝不把 buildid 当游戏版本）。
+    if manifest_version is not None:
+        version, manifest = manifest_version
+        return {
+            "version": version,
+            "source": "appmanifest_108600.acf",
+            "source_path": str(manifest),
+        }
+    return {"version": "", "source": "", "source_path": ""}
+
+
+def autodetect_game_directories(
+    home: str | os.PathLike[str] | None = None,
+    log_path: str = "",
+) -> dict[str, str]:
+    """尽力探测本机工坊、本地 mods、默认日志目录与游戏版本；失败均不抛错。"""
     home_path = Path(home).expanduser() if home is not None else Path.home()
     local_candidates = [
         home_path / "Zomboid" / "mods",
@@ -787,9 +1078,14 @@ def autodetect_game_directories(home: str | os.PathLike[str] | None = None) -> d
             workshop_candidates.append(extra)
     workshop = next((path for path in workshop_candidates if path.is_dir()), None)
     logs = zomboid_dir if zomboid_dir.is_dir() else home_path / "Zomboid"
-    return {
+    detected = {
         "workshop": str(workshop) if workshop is not None else "",
         "local": str(local),
         "logs": str(logs),
         "zomboid_dir": str(zomboid_dir),
     }
+    version_info = autodetect_game_version(home_path, log_path=log_path)
+    detected["game_version"] = version_info["version"]
+    detected["game_version_source"] = version_info["source"]
+    detected["game_version_path"] = version_info["source_path"]
+    return detected

@@ -43,6 +43,11 @@ from core.models import (
 )
 from core.scanner import ScanResult, autodetect_game_directories, normalize_version_text
 from core.reference import ModListDiff
+from core.order_snapshot import (
+    OrderSnapshot,
+    apply_order_snapshot,
+    build_order_snapshot,
+)
 
 from .widgets.conflict_view import ConflictView
 from .widgets.diff_dialog import DiffDialog
@@ -70,6 +75,7 @@ from .workers import (
     export_task,
     load_preset_task,
     log_parse_task,
+    load_order_snapshot_task,
     reanalysis_task,
     scan_task,
 )
@@ -114,6 +120,7 @@ class MainWindow(QMainWindow):
             rules_path = str(Path(__file__).resolve().parent.parent / "rules.json")
         self._rules_path = os.path.abspath(str(rules_path))
         self._initial: dict[str, str] = dict(initial_paths or {})
+        self._cli_version_pinned = "target_version" in self._initial
         self._auto_scan_on_ready = bool(auto_scan)
         self._closing = False
 
@@ -139,6 +146,9 @@ class MainWindow(QMainWindow):
         self._detect_job = ""
         self._preset_job = ""
         self._diff_job = ""
+        self._order_job = ""
+        self._pending_order_notice = ""
+        self._pending_order_notice_missing = False
         self._export_kind_for_job = ""
         self._export_format_for_job = ""
         self._diff_dialog: DiffDialog | None = None
@@ -397,6 +407,8 @@ class MainWindow(QMainWindow):
         self.source_bar.autoDetectRequested.connect(self._on_auto_detect_requested)
         self.source_bar.loadPresetRequested.connect(self._on_load_preset_requested)
         self.source_bar.savePresetRequested.connect(self._on_save_preset_requested)
+        self.source_bar.saveOrderRequested.connect(self._on_save_order_requested)
+        self.source_bar.loadOrderRequested.connect(self._on_load_order_requested)
         self.empty_scan_button.clicked.connect(self._on_scan_requested)
         self.enable_all_button.clicked.connect(self._on_enable_all)
         self.disable_all_button.clicked.connect(self._on_disable_all)
@@ -469,6 +481,7 @@ class MainWindow(QMainWindow):
                 self._detect_job,
                 self._preset_job,
                 self._diff_job,
+                self._order_job,
             )
             if job
         ]
@@ -508,7 +521,7 @@ class MainWindow(QMainWindow):
 
     def _update_toolbar_state(self) -> None:
         has_mods = self.mod_model.rowCount() > 0
-        busy = bool(self._scan_job or self._analysis_job)
+        busy = bool(self._scan_job or self._analysis_job or self._order_job)
         for button in (
             self.enable_all_button,
             self.disable_all_button,
@@ -516,6 +529,13 @@ class MainWindow(QMainWindow):
         ):
             button.setEnabled(has_mods and not busy)
         self.sort_button.setEnabled(has_mods and not busy)
+        order_state_ready = (
+            self._scan_result is not None
+            and self._analysis is not None
+            and not busy
+        )
+        self.source_bar.save_order_button.setEnabled(order_state_ready)
+        self.source_bar.load_order_button.setEnabled(order_state_ready)
 
     def _rules_hint_text(self) -> str:
         if self._rules is None:
@@ -569,6 +589,8 @@ class MainWindow(QMainWindow):
             self._on_preset_finished(job_id, result)
         elif kind == "diff":
             self._on_diff_finished(job_id, result)
+        elif kind == "order_load":
+            self._on_order_load_finished(job_id, result)
 
     @Slot(str, str, str, str)
     def _on_job_failed(self, job_id: str, kind: str, error_type: str, message: str) -> None:
@@ -588,6 +610,8 @@ class MainWindow(QMainWindow):
             self._on_aux_failed(job_id, "载入路径预设失败", message)
         elif kind == "diff":
             self._on_diff_failed(job_id, message)
+        elif kind == "order_load":
+            self._on_order_load_failed(job_id, message)
 
     @Slot(str, str)
     def _on_job_cancelled(self, job_id: str, kind: str) -> None:
@@ -608,12 +632,56 @@ class MainWindow(QMainWindow):
         elif kind == "diff" and job_id == self._diff_job:
             self._diff_job = ""
             self._hide_progress_if_idle()
+        elif kind == "order_load" and job_id == self._order_job:
+            self._order_job = ""
+            self._pending_order_notice = ""
+            self._pending_order_notice_missing = False
+            self._hide_progress_if_idle()
+            self._update_toolbar_state()
+            self._set_status("载入排序快照已取消", "info")
 
     # ================================================================== 启动：加载规则与探测
+    def _detected_version_fields(self, detected: dict[str, Any]) -> tuple[str, str, str]:
+        raw = detected.get("game_version", "")
+        version = ""
+        if isinstance(raw, str) and raw.strip():
+            try:
+                version = normalize_version_text(raw)
+            except ValueError:
+                version = ""
+        source = str(detected.get("game_version_source", "") or "")
+        path = str(detected.get("game_version_path", "") or "")
+        return version, source, path
+
+    def _set_detected_version_hint(self, version: str, source: str, path: str) -> None:
+        base = (
+            "B42 自动选层：common + 不高于目标的最高版本层。\n"
+            "启动/自动探测会只读读取本机游戏版本；可用 --version 固定目标版本。"
+        )
+        if self._cli_version_pinned:
+            self.source_bar.set_version_hint(
+                "B42 自动选层：common + 不高于目标的最高版本层", tooltip=base
+            )
+            return
+        if version:
+            hint = f"自动识别版本 {version}" + (f" · {source}" if source else "")
+            tip = (
+                f"已从 {path} 自动识别游戏版本 {version}。\n" if path else f"已自动识别游戏版本 {version}。\n"
+            ) + base
+            self.source_bar.set_version_hint(hint, tooltip=tip)
+        else:
+            self.source_bar.set_version_hint(
+                "未自动识别版本，请手动确认",
+                tooltip="未在本机常见位置找到可解析的游戏版本；保留当前目标版本，请手动确认。\n"
+                + base,
+            )
+
     def _bootstrap(self) -> None:
         if self._closing:
             return
-        function = lambda _progress, _cancel: bootstrap_task(self._rules_path, True)  # noqa: E731
+        function = lambda _progress, _cancel: bootstrap_task(  # noqa: E731
+            self._rules_path, True, self._initial.get("log_path", "")
+        )
         self._bootstrap_job = self.manager.submit("bootstrap", function)
         self._set_status("正在后台加载规则并探测游戏目录…", "busy")
 
@@ -646,7 +714,17 @@ class MainWindow(QMainWindow):
             if "local" in self._initial
             else detected.get("local", "")
         )
-        version = self._initial.get("target_version") or self.source_bar.target_version()
+        detected_version, detected_source, detected_path = self._detected_version_fields(detected)
+        version = self._initial.get("target_version")
+        if version is not None:
+            try:
+                version = normalize_version_text(version)
+            except ValueError:
+                version = self.source_bar.target_version()
+        elif detected_version:
+            version = detected_version
+        else:
+            version = self.source_bar.target_version()
         log_path = (
             self._initial["log_path"]
             if "log_path" in self._initial
@@ -655,6 +733,7 @@ class MainWindow(QMainWindow):
         self.source_bar.set_paths(workshop, local, version)
         self.log_view.set_log_path(log_path)
         self._default_log_dir = detected.get("zomboid_dir") or detected.get("logs", "")
+        self._set_detected_version_hint(detected_version, detected_source, detected_path)
         hint = (
             "已加载规则 · 工坊与本地路径可随时修改后扫描"
             if workshop
@@ -662,7 +741,23 @@ class MainWindow(QMainWindow):
         )
         self.source_bar.source_hint.setText(hint)
         self._hide_progress_if_idle()
-        self._set_status("环境已就绪：规则已加载，路径已自动探测。点击“扫描并检查”开始。", "ok")
+        if self._cli_version_pinned:
+            status = (
+                "环境已就绪：规则已加载，路径已自动探测；"
+                f"保留 --version 指定的目标版本 {self.source_bar.target_version()}。"
+                "点击“扫描并检查”开始。"
+            )
+        elif detected_version:
+            status = (
+                "环境已就绪：规则已加载，路径与游戏版本已自动探测"
+                f"（{detected_version}，来源 {detected_source or '本机'}）。点击“扫描并检查”开始。"
+            )
+        else:
+            status = (
+                "环境已就绪：规则已加载，路径已自动探测；"
+                "未自动识别游戏版本，请手动确认目标版本。点击“扫描并检查”开始。"
+            )
+        self._set_status(status, "ok")
         if self._auto_scan_on_ready:
             self._auto_scan_on_ready = False
             QTimer.singleShot(0, self._on_scan_requested)
@@ -755,6 +850,8 @@ class MainWindow(QMainWindow):
         self._selected_uid = ""
         self._locked_uids = []
         self._ignored_keys = []
+        self._pending_order_notice = ""
+        self._pending_order_notice_missing = False
         self._log_result = None
         self.log_view.clear_result()
         self.export_drawer.clear_saved()
@@ -975,11 +1072,20 @@ class MainWindow(QMainWindow):
                 + "。导出已锁定，详见“冲突诊断”。",
                 "error",
             )
+        notice = self._pending_order_notice
+        notice_missing = self._pending_order_notice_missing
+        self._pending_order_notice = ""
+        self._pending_order_notice_missing = False
+        if notice:
+            tone = "error" if not result.sort_result.ok else ("info" if notice_missing else "ok")
+            self._set_status(notice + " " + self.status_label.text(), tone)
 
     def _on_analysis_failed(self, job_id: str, error_type: str, message: str) -> None:
         if job_id != self._analysis_job:
             return
         self._analysis_job = ""
+        self._pending_order_notice = ""
+        self._pending_order_notice_missing = False
         self._hide_progress_if_idle()
         self._restore_committed_after_failure()
         self._set_status(f"分析失败，已恢复上一次有效预览：{message}", "error")
@@ -1360,11 +1466,14 @@ class MainWindow(QMainWindow):
         if self._detect_job:
             self.manager.cancel(self._detect_job)
             self._detect_job = ""
-        function = lambda _progress, _cancel: autodetect_game_directories()  # noqa: E731
+        current_log_path = self.log_view.log_path()
+        function = lambda _progress, _cancel: autodetect_game_directories(  # noqa: E731
+            log_path=current_log_path
+        )
         self._detect_job = self.manager.submit("detect", function)
         self.busy_bar.setValue(2)
         self.busy_bar.show()
-        self._set_status("正在后台探测本机工坊 108600、Zomboid/mods 与日志目录…", "busy")
+        self._set_status("正在后台探测本机工坊 108600、Zomboid/mods、日志目录与游戏版本…", "busy")
 
     def _on_detect_finished(self, job_id: str, result: object) -> None:
         if job_id != self._detect_job:
@@ -1379,12 +1488,30 @@ class MainWindow(QMainWindow):
         if not self.log_view.log_path() and detected.get("logs"):
             self.log_view.set_log_path(detected["logs"])
         self._default_log_dir = detected.get("zomboid_dir") or detected.get("logs", "")
+        detected_version, detected_source, detected_path = self._detected_version_fields(detected)
+        if not self._cli_version_pinned and detected_version:
+            self.source_bar.set_paths(target_version=detected_version)
+        self._set_detected_version_hint(detected_version, detected_source, detected_path)
+        if self._cli_version_pinned:
+            version_message = (
+                f"保留 --version 指定的目标版本 {self.source_bar.target_version()}"
+            )
+        elif detected_version:
+            version_message = f"已自动识别游戏版本 {detected_version}（{detected_source or '本机'}）"
+        else:
+            version_message = "未自动识别游戏版本，请手动确认目标版本"
         if detected.get("workshop"):
             self.source_bar.source_hint.setText("自动探测完成：已填入工坊 108600 与本地 MOD 目录")
-            self._set_status("自动探测完成：已更新路径，点击“扫描并检查”开始只读分析。", "ok")
+            self._set_status(
+                f"自动探测完成：已更新路径；{version_message}。点击“扫描并检查”开始只读分析。",
+                "ok" if detected_version or self._cli_version_pinned else "info",
+            )
         else:
             self.source_bar.source_hint.setText("自动探测完成：未找到工坊 108600，可手动选择或保留留空")
-            self._set_status("未自动找到 Steam 工坊 108600；本地默认路径已填入，可手动选择工坊目录。", "info")
+            self._set_status(
+                f"未自动找到 Steam 工坊 108600；本地默认路径已填入；{version_message}。",
+                "info",
+            )
 
     def _on_aux_failed(self, job_id: str, title: str, message: str) -> None:
         if job_id == self._detect_job:
@@ -1446,7 +1573,165 @@ class MainWindow(QMainWindow):
         }
         self._start_aux_export("preset", path, preset)
 
-    def _start_aux_export(self, kind: str, path: str, preset: dict[str, str] | None = None) -> None:
+    # ------------------------------------------------------------------ 排序快照保存 / 载入
+    def _enabled_mod_ids_in_ui_order(self) -> list[str]:
+        if self._scan_result is None:
+            return []
+        by_uid = {mod.uid: mod for mod in self._scan_result.mods}
+        return [
+            by_uid[uid].mod_id
+            for uid in self.mod_model.enabled_uids_in_order()
+            if uid in by_uid and by_uid[uid].mod_id
+        ]
+
+    def _locked_mod_ids_in_ui_order(self) -> list[str]:
+        if self._scan_result is None:
+            return []
+        by_uid = {mod.uid: mod for mod in self._scan_result.mods}
+        locked = set(self._locked_uids)
+        return [
+            by_uid[uid].mod_id
+            for uid in self.mod_model.enabled_uids_in_order()
+            if uid in locked and uid in by_uid and by_uid[uid].mod_id
+        ]
+
+    def _on_save_order_requested(self) -> None:
+        if not self._bootstrap_ready or self._rules is None:
+            self._set_status("规则仍在加载，请稍候。", "info")
+            return
+        if self._scan_result is None or self._analysis is None:
+            self._set_status("请先完成扫描并检查，再保存排序快照。", "info")
+            return
+        if self._scan_job or self._analysis_job or self._order_job:
+            self._set_status("分析任务尚未完成，请等待结束后再保存排序快照。", "info")
+            return
+        if self._export_job:
+            self._set_status("已有导出任务正在进行，请等待其完成后再试。", "info")
+            return
+        try:
+            target_version = normalize_version_text(self.source_bar.target_version())
+        except ValueError as exc:
+            self._show_error("目标版本无效", str(exc))
+            return
+        path = self._ask_save_path(
+            "保存当前排序快照",
+            "pz-mod-order.json",
+            "排序快照 (*.json)",
+            ".json",
+        )
+        if not path:
+            return
+        try:
+            snapshot = build_order_snapshot(
+                target_version,
+                self._enabled_mod_ids_in_ui_order(),
+                self._locked_mod_ids_in_ui_order(),
+                self._ignored_keys,
+            )
+        except ValueError as exc:
+            self._show_error("无法保存排序快照", str(exc))
+            return
+        self._start_aux_export(
+            "order_snapshot", path, order_snapshot=snapshot.to_dict()
+        )
+
+    def _on_load_order_requested(self) -> None:
+        if self._scan_result is None or self._analysis is None or self._rules is None:
+            self._set_status("请先完成扫描并检查，再载入排序快照。", "info")
+            return
+        if self._scan_job or self._analysis_job or self._order_job:
+            self._set_status("分析任务尚未完成，请等待结束后再载入排序快照。", "info")
+            return
+        filename, _selected = QFileDialog.getOpenFileName(
+            self,
+            "载入排序快照",
+            str(Path(self._default_save_start("pz-mod-order.json")).parent),
+            "排序快照 (*.json);;所有文件 (*)",
+        )
+        if not filename:
+            return
+        self._order_job = self.manager.submit(
+            "order_load", load_order_snapshot_task(filename)
+        )
+        self.busy_bar.setValue(2)
+        self.busy_bar.show()
+        self._set_status("正在后台读取排序快照…", "busy")
+        self._update_toolbar_state()
+
+    def _on_order_load_finished(self, job_id: str, result: object) -> None:
+        if job_id != self._order_job:
+            return
+        self._order_job = ""
+        self._hide_progress_if_idle()
+        if not isinstance(result, OrderSnapshot):
+            self._set_status("排序快照任务返回了意外结果。", "error")
+            self._update_toolbar_state()
+            return
+        if self._scan_result is None or self._rules is None:
+            self._set_status("当前没有可用于匹配的扫描结果，请先扫描并检查。", "error")
+            self._update_toolbar_state()
+            return
+        try:
+            current_target = normalize_version_text(self.source_bar.target_version())
+        except ValueError:
+            current_target = self._scan_result.target_version
+        try:
+            plan = apply_order_snapshot(result, self._scan_result.mods, current_target)
+        except ValueError as exc:
+            self._set_status(f"载入排序快照失败：{exc}", "error")
+            self._update_toolbar_state()
+            self._show_error("载入排序快照失败", str(exc))
+            return
+        self._enabled_uids = list(plan.enabled_uids)
+        self._locked_uids = list(plan.locked_uids)
+        self._ignored_keys = list(plan.ignored_keys)
+        self._order_uids = list(plan.order_uids)
+        selected = (
+            self._selected_uid
+            if self._selected_uid in set(plan.enabled_uids)
+            else (plan.enabled_uids[0] if plan.enabled_uids else "")
+        )
+        self._selected_uid = selected
+
+        parts = [
+            f"已载入排序快照：恢复 {len(plan.enabled_uids)} 个启用 MOD、"
+            f"{len(plan.locked_uids)} 个锁定项。"
+        ]
+        if plan.missing_mod_ids:
+            names = "、".join(plan.missing_mod_ids[:6])
+            if len(plan.missing_mod_ids) > 6:
+                names += "…"
+            parts.append(
+                f"已温和跳过当前未安装或不可用的 MOD（{len(plan.missing_mod_ids)}）：{names}。"
+            )
+        parts.extend(plan.warnings)
+        self._pending_order_notice = " ".join(parts)
+        self._pending_order_notice_missing = bool(plan.missing_mod_ids or plan.warnings)
+        self._start_analysis(
+            mode="manual",
+            base_order_uids=list(plan.order_uids),
+            selected_uid=selected,
+            status_text="正在按排序快照恢复启用 / 顺序 / 锁定并重新校验硬约束…",
+        )
+
+    def _on_order_load_failed(self, job_id: str, message: str) -> None:
+        if job_id != self._order_job:
+            return
+        self._order_job = ""
+        self._pending_order_notice = ""
+        self._pending_order_notice_missing = False
+        self._hide_progress_if_idle()
+        self._update_toolbar_state()
+        self._set_status(f"载入排序快照失败：{message}", "error")
+        self._show_error("载入排序快照失败", message)
+
+    def _start_aux_export(
+        self,
+        kind: str,
+        path: str,
+        preset: dict[str, str] | None = None,
+        order_snapshot: dict[str, Any] | None = None,
+    ) -> None:
         if self._rules is None:
             return
         if self._export_job:
@@ -1462,6 +1747,7 @@ class MainWindow(QMainWindow):
             workshop_path=self.source_bar.workshop_path(),
             local_path=self.source_bar.local_path(),
             preset=preset,
+            order_snapshot=order_snapshot,
         )
         self._export_kind_for_job = kind
         self._export_format_for_job = ""
@@ -1665,9 +1951,18 @@ class MainWindow(QMainWindow):
             "preset": "路径预设",
             "manifest": "单机纯 ID 清单",
             "default_backup": "default.txt 备份副本",
+            "order_snapshot": "排序快照",
         }
         label = labels.get(kind, "导出文件")
-        if kind == "default_backup":
+        if kind == "order_snapshot":
+            message = (
+                f"已保存排序快照：\n{path}\n"
+                "包含目标版本、当前启用顺序、锁定项与忽略项；"
+                "不会修改游戏 MOD、存档或路径预设。"
+            )
+            if self._analysis is not None and not self._analysis.sort_result.ok:
+                message += "\n提示：保存时当前排序仍有未满足的硬约束；载入后仍会重新校验。"
+        elif kind == "default_backup":
             label = "default.txt 备份副本"
             message = (
                 f"已保存 default.txt 备份副本：\n{path}\n"
@@ -1698,7 +1993,7 @@ class MainWindow(QMainWindow):
             message = f"已保存 {label}：\n{path}"
         if self.export_drawer.isVisible():
             self.export_drawer.show_saved(message)
-        elif kind in ("markdown", "json", "server", "rules", "manifest", "default_backup"):
+        elif kind in ("markdown", "json", "server", "rules", "manifest", "default_backup", "order_snapshot"):
             self._refresh_export_drawer()
             self._position_export_drawer()
             self.export_drawer.show()
@@ -1820,6 +2115,7 @@ class MainWindow(QMainWindow):
             self._detect_job,
             self._preset_job,
             self._diff_job,
+            self._order_job,
         ):
             if job:
                 self.manager.cancel(job)

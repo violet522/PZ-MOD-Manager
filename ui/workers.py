@@ -52,6 +52,12 @@ from core.scanner import (
     scan_mods,
 )
 from core.reference import diff_against_reference, load_reference_file
+from core.order_snapshot import (
+    OrderSnapshot,
+    export_order_snapshot_file,
+    load_order_snapshot_file,
+    order_snapshot_from_dict,
+)
 from core.sorter import sort_mods, validate_manual_order
 
 
@@ -110,6 +116,7 @@ class ExportRequest:
     log_result: LogParseResult | None = None
     preset: dict[str, str] | None = None
     manifest_format: str = "newline"
+    order_snapshot: dict[str, Any] | None = None
 
 
 def default_enabled_uids(mods: list[ModInfo]) -> list[str]:
@@ -217,10 +224,11 @@ def analysis_core(
 def bootstrap_task(
     rules_path: str,
     detect: bool = True,
+    log_path: str = "",
 ) -> dict[str, Any]:
     """读取规则并探测游戏目录。"""
     rules = load_rules(rules_path)
-    detected = autodetect_game_directories() if detect else {}
+    detected = autodetect_game_directories(log_path=log_path) if detect else {}
     return {"rules": rules, "detected": detected}
 
 
@@ -352,6 +360,15 @@ def export_task(
             progress("正在保存规则文件…", 0.25)
             path = export_rules_file(request.destination, request.rules, protected)
             return ExportOutcome(kind=kind, path=path, bytes_written=Path(path).stat().st_size)
+        if kind == "order_snapshot":
+            if request.order_snapshot is None:
+                raise ValueError("缺少排序快照内容")
+            snapshot = order_snapshot_from_dict(request.order_snapshot)
+            progress("正在保存排序快照…", 0.25)
+            path = export_order_snapshot_file(request.destination, snapshot, protected)
+            return ExportOutcome(
+                kind=kind, path=path, bytes_written=Path(path).stat().st_size
+            )
 
         progress("正在复核硬约束并重新生成导出数据…", 0.12)
         checked = analysis_core(
@@ -475,6 +492,26 @@ def diff_task(
         diff = diff_against_reference(current_mod_ids, snapshot)
         progress("参考清单对比完成", 1.0)
         return diff
+
+    return run
+
+
+def load_order_snapshot_task(
+    path: str,
+) -> Callable[[Callable[[str, float], None], Callable[[], bool]], OrderSnapshot]:
+    """后台只读载入排序快照。"""
+
+    def run(
+        progress: Callable[[str, float], None], cancel: Callable[[], bool]
+    ) -> OrderSnapshot:
+        if cancel():
+            raise OperationCancelled()
+        progress("正在读取排序快照…", 0.25)
+        snapshot = load_order_snapshot_file(path)
+        if cancel():
+            raise OperationCancelled()
+        progress("排序快照读取完成", 1.0)
+        return snapshot
 
     return run
 
