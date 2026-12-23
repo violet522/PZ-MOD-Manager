@@ -363,7 +363,7 @@ pz_mod_manager/
 ├── main.py
 ├── rules.json
 ├── requirements.txt
-├── .gitignore             # 忽略 .venv、dist、缓存、debug.log 等本地产物
+├── .gitignore             # 忽略 .venv、dist、缓存、last_state.json、debug.log 等本地产物
 ├── core/
 │   ├── __init__.py
 │   ├── models.py          # RulesConfig、ModInfo、FileInfo、ConflictIssue、SortResult、LogIssue 等
