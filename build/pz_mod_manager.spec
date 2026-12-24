@@ -12,6 +12,11 @@
 说明：不使用 onefile。onefile 的引导器必须在每次启动时向系统临时目录
 解压，部分受控或受限的 Windows 环境会报 "Could not create temporary
 directory!"；onedir 直接在 exe 同目录读取依赖，不依赖该解压步骤。
+
+精简：PySide6 的 PyInstaller hook 会带上与本工具无关的 Quick/QML/Pdf/Network/
+Svg/VirtualKeyboard、软件 OpenGL、翻译和图像/TLS 插件。本 spec 在 Analysis 后
+按目标路径显式过滤这些明显冗余项（保留 QtCore/QtGui/QtWidgets 及 qwindows/
+qdirect2d 桌面平台、样式与核心运行库），构建后必须做冷启动/渲染与功能冒烟。
 """
 
 from pathlib import Path
@@ -43,10 +48,63 @@ a = Analysis(
         "PySide6.QtDataVisualization",
         "PySide6.QtSql",
         "PySide6.QtTest",
+        "PySide6.QtNetwork",
+        "PySide6.QtPdf",
+        "PySide6.QtSvg",
+        "PySide6.QtOpenGL",
+        "PySide6.QtVirtualKeyboard",
+        "PySide6.QtQuickWidgets",
+        "PySide6.QtQmlModels",
+        "PySide6.QtQmlWorkerScript",
+        "PySide6.QtQmlMeta",
     ],
     noarchive=False,
     optimize=0,
 )
+
+# 仅保留 Qt Widgets 桌面渲染所需文件；以下为可选模块/插件/翻译，应用代码未导入。
+_TRIM_EXACT = {
+    "pyside6/qt6opengl.dll",
+    "pyside6/opengl32sw.dll",
+    "pyside6/qt6network.dll",
+    "pyside6/qt6pdf.dll",
+    "pyside6/qt6qml.dll",
+    "pyside6/qt6qmlmeta.dll",
+    "pyside6/qt6qmlmodels.dll",
+    "pyside6/qt6qmlworkerscript.dll",
+    "pyside6/qt6quick.dll",
+    "pyside6/qt6svg.dll",
+    "pyside6/qt6virtualkeyboard.dll",
+    "pyside6/qtnetwork.pyd",
+    "pyside6/qtpdf.pyd",
+    "pyside6/qtsvg.pyd",
+    "pyside6/qtsql.pyd",
+    "pyside6/qttest.pyd",
+    "pyside6/plugins/platforms/qoffscreen.dll",
+}
+_TRIM_PREFIXES = (
+    "pyside6/plugins/generic/",
+    "pyside6/plugins/imageformats/",
+    "pyside6/plugins/iconengines/",
+    "pyside6/plugins/networkinformation/",
+    "pyside6/plugins/platforminputcontexts/",
+    "pyside6/plugins/tls/",
+    "pyside6/translations/",
+)
+
+
+def _trimmed(destination: str) -> bool:
+    normalized = destination.replace("\\", "/").lstrip("./").casefold()
+    if normalized in _TRIM_EXACT:
+        return True
+    return normalized.startswith(_TRIM_PREFIXES)
+
+
+_before = len(a.binaries) + len(a.datas)
+a.binaries = [item for item in a.binaries if not _trimmed(item[0])]
+a.datas = [item for item in a.datas if not _trimmed(item[0])]
+print(f"[trim] removed {_before - len(a.binaries) - len(a.datas)} optional PySide6/Qt files")
+
 pyz = PYZ(a.pure)
 
 exe = EXE(

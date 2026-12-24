@@ -24,7 +24,7 @@ from .scanner import normalize_version_text
 
 
 TOOL_NAME = "PZ Mod Manager"
-TOOL_VERSION = "1.7.0"
+TOOL_VERSION = "1.7.1"
 REPORT_SCHEMA = "pz-mod-manager-report/1"
 PRESET_SCHEMA = "pz-mod-manager-preset/1"
 SINGLEPLAYER_MANIFEST_FORMATS = ("newline", "semicolon", "comma")
