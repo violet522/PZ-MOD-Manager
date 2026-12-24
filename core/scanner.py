@@ -8,7 +8,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from .models import (
     LAYOUT_B42,
@@ -741,49 +741,578 @@ def scan_mods(
     )
 
 
-def _steam_library_roots(home: Path, *, include_global_env: bool = True) -> list[Path]:
-    """尽力列出 Steam 库根（标准 Steam 目录 + libraryfolders.vdf）。"""
-    steam_roots: list[Path] = []
-    if include_global_env:
-        for env_name in ("ProgramFiles(x86)", "ProgramFiles"):
-            env_value = os.environ.get(env_name)
-            if env_value:
-                steam_roots.append(Path(env_value) / "Steam")
-    steam_roots.extend(
-        [
-            home / ".steam" / "steam",
-            home / ".local" / "share" / "Steam",
-            home / "Library" / "Application Support" / "Steam",
-            home / "Steam",
-        ]
+_WORKSHOP_APP_ID = "108600"
+_DRIVE_FALLBACK_TEMPLATES = (
+    Path("SteamLibrary"),
+    Path("Steam"),
+    Path("Games") / "Steam",
+    Path("Program Files (x86)") / "Steam",
+)
+
+
+def _normalize_path_candidate(raw: str | os.PathLike[str] | None) -> Path | None:
+    """规范化候选目录：去引号/空白、展开用户目录并 normpath；空或相对路径跳过。"""
+    if raw is None:
+        return None
+    text = str(raw).strip().strip('"').strip("'").strip()
+    if not text:
+        return None
+    try:
+        candidate = Path(os.path.normpath(os.path.expanduser(text)))
+    except (OSError, ValueError):
+        return None
+    if not candidate.is_absolute():
+        return None
+    return candidate
+
+
+def _path_key(path: Path) -> str:
+    try:
+        return os.path.normcase(os.path.abspath(str(path)))
+    except OSError:
+        return os.path.normcase(str(path))
+
+
+def _windows_registry_steam_roots() -> list[Path]:
+    """只读查询 Windows 注册表的 Steam 根目录；异常/无权限静默跳过。"""
+    if os.name != "nt":
+        return []
+    try:
+        import winreg  # type: ignore[import-not-found]
+    except Exception:
+        return []
+    queries = (
+        (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"),
     )
-    library_roots: list[Path] = []
-    for steam_root in steam_roots:
-        library_roots.append(steam_root)
-        for vdf_name in ("libraryfolders.vdf", "config/libraryfolders.vdf"):
-            vdf_path = steam_root / vdf_name
+    roots: list[Path] = []
+    for hive, subkey, value_name in queries:
+        try:
+            with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ) as key:
+                value, _kind = winreg.QueryValueEx(key, value_name)
+        except Exception:
+            continue
+        candidate = _normalize_path_candidate(value if isinstance(value, str) else None)
+        if candidate is not None and candidate not in roots:
+            roots.append(candidate)
+    return roots
+
+
+def _default_steam_root_candidates() -> list[Path]:
+    """常见 Windows Steam 根目录；非 Windows 只使用 home Steam 路径。"""
+    if os.name != "nt":
+        return []
+    candidates: list[Path] = []
+    for env_name in ("ProgramFiles(x86)", "ProgramFiles"):
+        env_value = os.environ.get(env_name)
+        if env_value:
+            candidate = _normalize_path_candidate(Path(env_value) / "Steam")
+            if candidate is not None and candidate not in candidates:
+                candidates.append(candidate)
+    for raw in (
+        Path("C:/Program Files (x86)/Steam"),
+        Path("C:/Program Files/Steam"),
+        Path("C:/Steam"),
+    ):
+        candidate = _normalize_path_candidate(raw)
+        if candidate is not None and candidate not in candidates:
+            candidates.append(candidate)
+    return candidates
+
+
+def _home_steam_roots(home: Path) -> list[Path]:
+    return [
+        home / ".steam" / "steam",
+        home / ".local" / "share" / "Steam",
+        home / "Library" / "Application Support" / "Steam",
+        home / "Steam",
+    ]
+
+
+def _steam_root_entries(
+    home: Path,
+    *,
+    registry_roots: Iterable[str | os.PathLike[str]] | None = None,
+    registry_reader: Any = None,
+    default_steam_roots: Iterable[str | os.PathLike[str]] | None = None,
+    include_global_defaults: bool = False,
+) -> list[tuple[Path, str]]:
+    """按 注册表 → 常见默认路径 → home 目录 的顺序收集 Steam 根（去重）。"""
+    entries: list[tuple[Path, str]] = []
+    seen: set[str] = set()
+
+    def add(raw: Any, source: str) -> None:
+        path = _normalize_path_candidate(raw)
+        if path is None:
+            return
+        key = _path_key(path)
+        if key in seen:
+            return
+        seen.add(key)
+        entries.append((path, source))
+
+    registry_values: list[Any] = []
+    if registry_roots is not None:
+        registry_values = list(registry_roots)
+    elif registry_reader is not None or include_global_defaults:
+        try:
+            if registry_reader is not None:
+                registry_values = list(registry_reader())
+            else:
+                registry_values = list(_windows_registry_steam_roots())
+        except Exception:
+            registry_values = []
+    for raw in registry_values:
+        add(raw, "registry")
+
+    default_values: list[Any] = []
+    if default_steam_roots is not None:
+        default_values = list(default_steam_roots)
+    elif include_global_defaults:
+        default_values = list(_default_steam_root_candidates())
+    for raw in default_values:
+        add(raw, "default")
+
+    for raw in _home_steam_roots(home):
+        add(raw, "home")
+    return entries
+
+
+def _vdf_tokens(text: str) -> Iterable[str]:
+    """最小 VDF 词法分析：带引号字符串（处理 \\\\ / \\" 转义）、大括号、裸 token。"""
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char.isspace():
+            index += 1
+            continue
+        if text.startswith("//", index):
+            newline = text.find("\n", index)
+            index = length if newline < 0 else newline + 1
+            continue
+        if char == "{":
+            yield "{"
+            index += 1
+            continue
+        if char == "}":
+            yield "}"
+            index += 1
+            continue
+        if char == '"':
+            index += 1
+            buffer: list[str] = []
+            while index < length:
+                current = text[index]
+                if current == "\\" and index + 1 < length:
+                    nxt = text[index + 1]
+                    if nxt in ("\\", '"'):
+                        buffer.append(nxt)
+                    elif nxt == "n":
+                        buffer.append("\n")
+                    elif nxt == "t":
+                        buffer.append("\t")
+                    else:
+                        # 非法/未知转义保留原字符，避免吞掉 Windows 单反斜杠路径。
+                        buffer.append("\\")
+                        buffer.append(nxt)
+                    index += 2
+                    continue
+                if current == '"':
+                    index += 1
+                    break
+                buffer.append(current)
+                index += 1
+            yield "".join(buffer)
+            continue
+        end = index
+        while end < length and not text[end].isspace() and text[end] not in '{}"':
+            end += 1
+        if end == index:
+            index += 1
+            continue
+        yield text[index:end]
+        index = end
+
+
+def _parse_vdf_tree(text: str) -> dict[str, Any]:
+    tokens = iter(_vdf_tokens(text))
+
+    def parse_block() -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        while True:
+            try:
+                token = next(tokens)
+            except StopIteration:
+                return result
+            if token == "}":
+                return result
+            if token == "{":
+                continue
+            key = token
+            try:
+                nxt = next(tokens)
+            except StopIteration:
+                result[key] = ""
+                return result
+            if nxt == "{":
+                result[key] = parse_block()
+            elif nxt == "}":
+                result[key] = ""
+                return result
+            else:
+                result[key] = nxt
+
+    try:
+        return parse_block()
+    except Exception:
+        return {}
+
+
+def _ci_get(mapping: Any, key: str) -> Any:
+    if not isinstance(mapping, dict):
+        return None
+    folded = key.casefold()
+    for item_key, value in mapping.items():
+        if str(item_key).casefold() == folded:
+            return value
+    return None
+
+
+def parse_libraryfolders_vdf(text: str) -> list[dict[str, Any]]:
+    """解析新旧 libraryfolders.vdf；返回按“apps 含 108600”优先排序的库列表。
+
+    新版块：``"1" { "path" "D:\\SteamLibrary" "apps" { "108600" "..." } }``
+    旧版：``"1" "D:\\SteamLibrary"``（数字键直接映射路径）。
+    解析失败/损坏尽量返回已解析部分或空列表，绝不抛出到探测流程。
+    """
+    try:
+        tree = _parse_vdf_tree(text)
+        container = _ci_get(tree, "libraryfolders")
+        if not isinstance(container, dict):
+            return []
+        libraries: dict[str, dict[str, Any]] = {}
+        for key, value in container.items():
+            path_raw: Any = None
+            has_app = False
+            if isinstance(value, str) and str(key).strip().isdigit():
+                path_raw = value
+            elif isinstance(value, dict):
+                path_raw = _ci_get(value, "path")
+                apps = _ci_get(value, "apps")
+                if isinstance(apps, dict):
+                    has_app = any(str(app_key).strip() == _WORKSHOP_APP_ID for app_key in apps.keys())
+            if not isinstance(path_raw, str):
+                continue
+            path = _normalize_path_candidate(path_raw)
+            if path is None:
+                continue
+            path_key = _path_key(path)
+            existing = libraries.get(path_key)
+            if existing is None:
+                libraries[path_key] = {
+                    "path": path,
+                    "apps_has_108600": bool(has_app),
+                    "library_key": str(key),
+                }
+            elif has_app:
+                existing["apps_has_108600"] = True
+        ordered = list(libraries.values())
+        ordered.sort(key=lambda item: (0 if item["apps_has_108600"] else 1))
+        return ordered
+    except Exception:
+        return []
+
+
+def _read_libraryfolders_vdf(path: Path) -> list[dict[str, Any]]:
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+    return parse_libraryfolders_vdf(text)
+
+
+def _discover_steam_libraries(
+    home: Path,
+    *,
+    registry_roots: Iterable[str | os.PathLike[str]] | None = None,
+    registry_reader: Any = None,
+    default_steam_roots: Iterable[str | os.PathLike[str]] | None = None,
+    include_global_defaults: bool = False,
+) -> dict[str, Any]:
+    """发现 Steam 根与其库（含 VDF）；库按 apps 含 108600 优先排序。"""
+    roots = _steam_root_entries(
+        home,
+        registry_roots=registry_roots,
+        registry_reader=registry_reader,
+        default_steam_roots=default_steam_roots,
+        include_global_defaults=include_global_defaults,
+    )
+    libraries: dict[str, dict[str, Any]] = {}
+    vdf_files: list[str] = []
+
+    def add_library(
+        raw_path: Any,
+        source: str,
+        steam_root: Path,
+        steam_root_source: str,
+        vdf_path: str = "",
+        apps_has: bool = False,
+    ) -> None:
+        path = _normalize_path_candidate(raw_path)
+        if path is None:
+            return
+        key = _path_key(path)
+        existing = libraries.get(key)
+        if existing is None:
+            libraries[key] = {
+                "path": path,
+                "source": source,
+                "steam_root": steam_root,
+                "steam_root_source": steam_root_source,
+                "vdf_path": vdf_path,
+                "apps_has_108600": bool(apps_has),
+            }
+            return
+        existing["apps_has_108600"] = existing["apps_has_108600"] or bool(apps_has)
+        if source == "libraryfolders.vdf" and existing["source"] != "libraryfolders.vdf":
+            existing.update(
+                source=source,
+                steam_root=steam_root,
+                steam_root_source=steam_root_source,
+                vdf_path=vdf_path,
+            )
+
+    for root, root_source in roots:
+        add_library(root, root_source, root, root_source)
+        for relative in (
+            "steamapps/libraryfolders.vdf",
+            "config/libraryfolders.vdf",
+            "libraryfolders.vdf",
+        ):
+            vdf_path = root / Path(relative)
             try:
                 if not vdf_path.is_file():
                     continue
-                text = vdf_path.read_text(encoding="utf-8", errors="replace")
+                text = vdf_path.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 continue
-            for match in re.finditer(r'"path"\s+"([^"]+)"', text, flags=re.IGNORECASE):
-                raw = match.group(1).replace("\\\\", "\\")
-                library = Path(raw)
-                if library not in library_roots:
-                    library_roots.append(library)
-    return library_roots
+            vdf_files.append(str(vdf_path))
+            for item in parse_libraryfolders_vdf(text):
+                add_library(
+                    item["path"],
+                    "libraryfolders.vdf",
+                    root,
+                    root_source,
+                    str(vdf_path),
+                    item["apps_has_108600"],
+                )
+    ordered = list(libraries.values())
+    ordered.sort(key=lambda item: (0 if item["apps_has_108600"] else 1))
+    return {
+        "steam_roots": [{"path": root, "source": source} for root, source in roots],
+        "libraries": ordered,
+        "vdf_files": list(dict.fromkeys(vdf_files)),
+    }
+
+
+def _steam_library_roots(home: Path, *, include_global_env: bool = True) -> list[Path]:
+    """版本探测用：返回发现的 Steam/库根（库路径去重，高优先级在前）。"""
+    discovery = _discover_steam_libraries(
+        home, include_global_defaults=include_global_env
+    )
+    return [entry["path"] for entry in discovery["libraries"]]
 
 
 def _steam_workshop_candidates(home: Path) -> list[Path]:
-    candidates: list[Path] = []
-    library_roots = _steam_library_roots(home)
-    for library in library_roots:
-        candidate = library / "steamapps" / "workshop" / "content" / "108600"
-        if candidate not in candidates:
-            candidates.append(candidate)
-    return candidates
+    discovery = _discover_steam_libraries(
+        home, include_global_defaults=home is None
+    )
+    return [
+        entry["path"] / "steamapps" / "workshop" / "content" / _WORKSHOP_APP_ID
+        for entry in discovery["libraries"]
+    ]
+
+
+def _windows_drive_roots() -> list[Path]:
+    """轻量枚举 C:–Z: 可用盘符根；不做任何递归扫描。"""
+    if os.name != "nt":
+        return []
+    roots: list[Path] = []
+    for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+        candidate = Path(f"{letter}:/")
+        try:
+            if candidate.is_dir():
+                roots.append(candidate)
+        except OSError:
+            continue
+    return roots
+
+
+def _workshop_dir_state(path: Path) -> tuple[bool, bool]:
+    """返回 (目录存在, 含有效内容)。仅一层子项；空目录/仅空子目录不算有效。"""
+    try:
+        if not path.is_dir():
+            return False, False
+        entries = list(path.iterdir())
+    except OSError:
+        return False, False
+    for entry in entries:
+        try:
+            if entry.is_file():
+                return True, True
+            if entry.is_dir() and any(entry.iterdir()):
+                return True, True
+        except OSError:
+            continue
+    return True, False
+
+
+def _steam_source_label(source: str) -> str:
+    return {
+        "registry": "注册表",
+        "default": "默认安装路径",
+        "home": "用户目录",
+        "libraryfolders.vdf": "libraryfolders.vdf",
+    }.get(source, source)
+
+
+def detect_steam_workshop(
+    home: str | os.PathLike[str] | None = None,
+    *,
+    registry_roots: Iterable[str | os.PathLike[str]] | None = None,
+    registry_reader: Any = None,
+    default_steam_roots: Iterable[str | os.PathLike[str]] | None = None,
+    drive_roots: Iterable[str | os.PathLike[str]] | None = None,
+    include_global_defaults: bool | None = None,
+) -> dict[str, Any]:
+    """只读探测 Project Zomboid 工坊 108600 目录并记录命中来源。
+
+    流程：注册表 Steam 根 → 默认安装根 → home Steam 根 → 各根
+    ``steamapps/libraryfolders.vdf``（新旧格式，apps 含 108600 优先）→ 轮询库下
+    ``steamapps/workshop/content/108600``，跳过空残留目录；全部未命中则轻量枚举盘符
+    检查常见顶层目录（可注入 ``drive_roots`` 做隔离测试/诊断）。返回的 ``source``
+    为 registry / libraryfolders.vdf / drive-fallback / default-steam-root /
+    home-steam-root / not-found 之一，并含详细 ``source_detail`` 与候选检查记录。
+    """
+    explicit_home = home is not None
+    home_path = Path(home).expanduser() if explicit_home else Path.home()
+    include_global = (
+        (not explicit_home) if include_global_defaults is None else bool(include_global_defaults)
+    )
+    discovery = _discover_steam_libraries(
+        home_path,
+        registry_roots=registry_roots,
+        registry_reader=registry_reader,
+        default_steam_roots=default_steam_roots,
+        include_global_defaults=include_global,
+    )
+    candidates_report: list[dict[str, Any]] = []
+    for library in discovery["libraries"]:
+        candidate = library["path"] / "steamapps" / "workshop" / "content" / _WORKSHOP_APP_ID
+        exists, nonempty = _workshop_dir_state(candidate)
+        root_source = library["steam_root_source"]
+        is_vdf = library["source"] == "libraryfolders.vdf"
+        candidates_report.append(
+            {
+                "path": str(candidate),
+                "exists": exists,
+                "nonempty": nonempty,
+                "library_source": library["source"],
+                "steam_root": str(library["steam_root"]),
+                "steam_root_source": root_source,
+                "apps_has_108600": bool(library["apps_has_108600"]),
+                "vdf_path": library["vdf_path"],
+            }
+        )
+        if not nonempty:
+            continue
+        if is_vdf:
+            source = "libraryfolders.vdf"
+            root_label = _steam_source_label(root_source)
+            detail = (
+                f"{root_label} Steam 根目录 {library['steam_root']} 的 "
+                f"libraryfolders.vdf（{library['vdf_path']}）"
+                + ("，apps 含 108600（高优先级）" if library["apps_has_108600"] else "")
+                + f" → {candidate}"
+            )
+        else:
+            root_source = library["source"]
+            source = {
+                "registry": "registry",
+                "default": "default-steam-root",
+                "home": "home-steam-root",
+            }.get(root_source, "steam-root")
+            detail = (
+                f"{_steam_source_label(root_source)} Steam 根目录 {library['path']} → {candidate}"
+            )
+        return {
+            "workshop": str(candidate),
+            "source": source,
+            "source_detail": detail,
+            "steam_root": str(library["steam_root"]),
+            "steam_root_source": root_source,
+            "vdf_path": library["vdf_path"],
+            "candidates": candidates_report,
+            "vdf_files": discovery["vdf_files"],
+        }
+
+    fallback_roots: list[Path] = []
+    raw_drives = (
+        list(drive_roots)
+        if drive_roots is not None
+        else (_windows_drive_roots() if include_global else [])
+    )
+    for raw_root in raw_drives:
+        root = _normalize_path_candidate(raw_root)
+        if root is not None and root not in fallback_roots:
+            fallback_roots.append(root)
+    for drive_root in fallback_roots:
+        for template in _DRIVE_FALLBACK_TEMPLATES:
+            candidate = (
+                drive_root
+                / template
+                / "steamapps"
+                / "workshop"
+                / "content"
+                / _WORKSHOP_APP_ID
+            )
+            exists, nonempty = _workshop_dir_state(candidate)
+            candidates_report.append(
+                {
+                    "path": str(candidate),
+                    "exists": exists,
+                    "nonempty": nonempty,
+                    "library_source": "drive-fallback",
+                    "steam_root": str(drive_root),
+                    "steam_root_source": "drive-fallback",
+                    "apps_has_108600": False,
+                    "vdf_path": "",
+                }
+            )
+            if nonempty:
+                return {
+                    "workshop": str(candidate),
+                    "source": "drive-fallback",
+                    "source_detail": f"盘符兜底：{candidate}",
+                    "steam_root": str(drive_root),
+                    "steam_root_source": "drive-fallback",
+                    "vdf_path": "",
+                    "candidates": candidates_report,
+                    "vdf_files": discovery["vdf_files"],
+                }
+    detail = f"未找到有效的 108600 工坊目录（已检查 {len(candidates_report)} 个候选）"
+    return {
+        "workshop": "",
+        "source": "not-found",
+        "source_detail": detail,
+        "steam_root": "",
+        "steam_root_source": "",
+        "vdf_path": "",
+        "candidates": candidates_report,
+        "vdf_files": discovery["vdf_files"],
+    }
 
 
 def _decode_text_prefix(raw: bytes) -> str:
@@ -1056,8 +1585,21 @@ def autodetect_game_version(
 def autodetect_game_directories(
     home: str | os.PathLike[str] | None = None,
     log_path: str = "",
+    *,
+    registry_roots: Iterable[str | os.PathLike[str]] | None = None,
+    registry_reader: Any = None,
+    default_steam_roots: Iterable[str | os.PathLike[str]] | None = None,
+    drive_roots: Iterable[str | os.PathLike[str]] | None = None,
+    include_global_defaults: bool | None = None,
 ) -> dict[str, str]:
-    """尽力探测本机工坊、本地 mods、默认日志目录与游戏版本；失败均不抛错。"""
+    """尽力探测本机工坊、本地 mods、默认日志目录与游戏版本；失败均不抛错。
+
+    工坊 108600 由 :func:`detect_steam_workshop` 负责（注册表 → 默认 Steam 根 →
+    libraryfolders.vdf 新旧格式/多盘符库 → 盘符兜底 → 跳过空目录），并在返回中
+    记录 ``workshop_source`` / ``workshop_detail`` / ``steam_root``。``home`` 显式
+    传入时默认不读取真实注册表/全局盘符，可用 ``registry_roots`` / ``drive_roots``
+    等注入测试环境；生产调用 ``home=None`` 会启用注册表与盘符兜底。
+    """
     home_path = Path(home).expanduser() if home is not None else Path.home()
     local_candidates = [
         home_path / "Zomboid" / "mods",
@@ -1067,24 +1609,27 @@ def autodetect_game_directories(
     local = next((path for path in local_candidates if path.is_dir()), local_candidates[0])
     zomboid_dir = local.parent
 
-    workshop_candidates = _steam_workshop_candidates(home_path)
-    for extra in (
-        Path("C:/Program Files (x86)/Steam/steamapps/workshop/content/108600"),
-        Path("C:/Program Files/Steam/steamapps/workshop/content/108600"),
-        Path("D:/SteamLibrary/steamapps/workshop/content/108600"),
-        Path("E:/SteamLibrary/steamapps/workshop/content/108600"),
-    ):
-        if extra not in workshop_candidates:
-            workshop_candidates.append(extra)
-    workshop = next((path for path in workshop_candidates if path.is_dir()), None)
+    workshop_info = detect_steam_workshop(
+        home,
+        registry_roots=registry_roots,
+        registry_reader=registry_reader,
+        default_steam_roots=default_steam_roots,
+        drive_roots=drive_roots,
+        include_global_defaults=include_global_defaults,
+    )
     logs = zomboid_dir if zomboid_dir.is_dir() else home_path / "Zomboid"
     detected = {
-        "workshop": str(workshop) if workshop is not None else "",
+        "workshop": str(workshop_info.get("workshop", "")),
+        "workshop_source": str(workshop_info.get("source", "not-found")),
+        "workshop_detail": str(workshop_info.get("source_detail", "")),
+        "workshop_vdf": str(workshop_info.get("vdf_path", "")),
+        "steam_root": str(workshop_info.get("steam_root", "")),
         "local": str(local),
         "logs": str(logs),
         "zomboid_dir": str(zomboid_dir),
     }
-    version_info = autodetect_game_version(home_path, log_path=log_path)
+    # home=None 时保留生产模式的全局探测；显式 home 仅作隔离测试。
+    version_info = autodetect_game_version(home if home is not None else None, log_path=log_path)
     detected["game_version"] = version_info["version"]
     detected["game_version_source"] = version_info["source"]
     detected["game_version_path"] = version_info["source_path"]

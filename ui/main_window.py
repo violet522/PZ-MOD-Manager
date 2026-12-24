@@ -778,6 +778,10 @@ class MainWindow(QMainWindow):
             else "已加载规则 · 未自动找到工坊 108600，可手动选择路径"
         )
         self.source_bar.source_hint.setText(hint)
+        if workshop and detected.get("workshop_detail"):
+            self.source_bar.source_hint.setToolTip(
+                f"工坊来源：{detected.get('workshop_source', '')}\n{detected['workshop_detail']}"
+            )
         self._hide_progress_if_idle()
         if self._cli_version_pinned:
             status = (
@@ -1553,14 +1557,23 @@ class MainWindow(QMainWindow):
             version_message = f"已自动识别游戏版本 {detected_version}（{detected_source or '本机'}）"
         else:
             version_message = "未自动识别游戏版本，请手动确认目标版本"
+        workshop_source = str(detected.get("workshop_source", "") or "")
+        workshop_detail = str(detected.get("workshop_detail", "") or "")
         if detected.get("workshop"):
-            self.source_bar.source_hint.setText("自动探测完成：已填入工坊 108600 与本地 MOD 目录")
+            hint = "自动探测完成：已填入工坊 108600 与本地 MOD 目录"
+            if workshop_source:
+                hint += f"（{workshop_source}）"
+            self.source_bar.source_hint.setText(hint)
+            self.source_bar.source_hint.setToolTip(workshop_detail)
+            source_suffix = f" 工坊来源：{workshop_source}。" if workshop_source else ""
             self._set_status(
-                f"自动探测完成：已更新路径；{version_message}。点击“扫描并检查”开始只读分析。",
+                f"自动探测完成：已更新路径；{version_message}。{source_suffix}"
+                "点击“扫描并检查”开始只读分析。",
                 "ok" if detected_version or self._cli_version_pinned else "info",
             )
         else:
             self.source_bar.source_hint.setText("自动探测完成：未找到工坊 108600，可手动选择或保留留空")
+            self.source_bar.source_hint.setToolTip(workshop_detail)
             self._set_status(
                 f"未自动找到 Steam 工坊 108600；本地默认路径已填入；{version_message}。",
                 "info",

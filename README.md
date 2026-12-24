@@ -10,13 +10,13 @@ GitHub 仓库：<https://github.com/violet522/PZ-MOD-Manager>
 
 ## 下载发布版（GitHub Releases）
 
-- [最新发布](https://github.com/violet522/PZ-MOD-Manager/releases/latest) · [v1.4.0 发布页](https://github.com/violet522/PZ-MOD-Manager/releases/tag/v1.4.0)
-- **推荐**：[PZModManager-windows-x64.zip](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.4.0/PZModManager-windows-x64.zip)（约 42.3 MB）。下载后**完整解压**，双击 `PZModManager\PZModManager.exe`；必须保留同级 `_internal` 文件夹。
-- [PZModManager.exe](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.4.0/PZModManager.exe)（约 1.9 MB）：仅用于更新已经解压的目录版主程序，**不能单独运行**；替换 EXE 后请保留原有 `_internal`。
-- [SHA256SUMS.txt](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.4.0/SHA256SUMS.txt)：发布资产校验值。PowerShell 可用 `Get-FileHash .\PZModManager-windows-x64.zip -Algorithm SHA256` 本地核对。
+- [最新发布](https://github.com/violet522/PZ-MOD-Manager/releases/latest) · [v1.5.0 发布页](https://github.com/violet522/PZ-MOD-Manager/releases/tag/v1.5.0)
+- **推荐**：[PZModManager-windows-x64.zip](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.5.0/PZModManager-windows-x64.zip)（约 42.3 MB）。下载后**完整解压**，双击 `PZModManager\PZModManager.exe`；必须保留同级 `_internal` 文件夹。
+- [PZModManager.exe](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.5.0/PZModManager.exe)（约 1.9 MB）：仅用于更新已经解压的目录版主程序，**不能单独运行**；替换 EXE 后请保留原有 `_internal`。
+- [SHA256SUMS.txt](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.5.0/SHA256SUMS.txt)：发布资产校验值。PowerShell 可用 `Get-FileHash .\PZModManager-windows-x64.zip -Algorithm SHA256` 本地核对。
 - 发布资产附在 GitHub Release 中，不提交到 Git 历史；`dist/`、`.venv/`、缓存与临时日志已写入 `.gitignore`，请勿从源码仓库直接寻找可执行文件。
 
-本版本发布说明见 [docs/RELEASE_NOTES_v1.4.0.md](docs/RELEASE_NOTES_v1.4.0.md)；历史版本见 [v1.3.0](docs/RELEASE_NOTES_v1.3.0.md)、[v1.2.0](docs/RELEASE_NOTES_v1.2.0.md)、[v1.1.0](docs/RELEASE_NOTES_v1.1.0.md) 与 [v1.0.0](docs/RELEASE_NOTES_v1.0.0.md)。
+本版本发布说明见 [docs/RELEASE_NOTES_v1.5.0.md](docs/RELEASE_NOTES_v1.5.0.md)；历史版本见 [v1.4.0](docs/RELEASE_NOTES_v1.4.0.md)、[v1.3.0](docs/RELEASE_NOTES_v1.3.0.md)、[v1.2.0](docs/RELEASE_NOTES_v1.2.0.md)、[v1.1.0](docs/RELEASE_NOTES_v1.1.0.md) 与 [v1.0.0](docs/RELEASE_NOTES_v1.0.0.md)。
 
 ## 源码运行（快速开始）
 
@@ -323,6 +323,35 @@ MyMod/
   - 若 CLI 给了 `--version`，则始终保留该版本，不被自动识别覆盖（状态栏注明“保留 --version 指定的目标版本”）。
   - 读取顺序（找到即返回）：显式日志输入框 → 用户 `Zomboid/version.txt` → 用户日志头部 → 安装目录标记 → appmanifest 显式字段；全程只读、失败不抛错。
 
+## Steam 多盘符库与工坊 108600 探测（v1.5.0）
+
+- Windows 下 Steam 本体在 C 盘、`108600` 工坊目录位于 D/E/F 等副盘时，自动探测会按以下只读流程寻找工坊目录：
+
+  1. **Steam 根目录候选（按优先级去重并规范化）**：
+     - 注册表 `HKCU\Software\Valve\Steam\SteamPath`、`HKLM\SOFTWARE\WOW6432Node\Valve\Steam\InstallPath`、`HKLM\SOFTWARE\Valve\Steam\InstallPath`；
+     - 常见默认路径：`ProgramFiles(x86)/Steam`、`ProgramFiles/Steam`、`C:\Program Files (x86)\Steam`、`C:\Program Files\Steam`、`C:\Steam`；
+     - 兼容原有用户目录 Steam 根（`.steam/steam`、`.local/share/Steam`、`Library/Application Support/Steam`、`~/Steam`）。
+     注册表异常/无权限会安全吞掉并继续后续来源。
+
+  2. **健壮解析 `libraryfolders.vdf`**：读取各候选根的 `steamapps/libraryfolders.vdf`（并兼容 `config/` 与根目录旧位置），UTF-8 `errors="ignore"`；同时支持：
+     - 新版块 `"1" { "path" "D:\\SteamLibrary" "apps" { "108600" "..." } }`；
+     - 旧版数字键映射 `"1" "D:\\SteamLibrary"`。
+     双反斜杠 `\\` 会正确还原为单 `\`；若某库的 `apps` 含 `"108600"`，该库排在候选高优先级；**即使 `apps` 没有 108600，也仍会检查该库下的真实工坊目录**。
+
+  3. **候选库遍历**：对每个 Steam 根与 VDF 库依次检查 `<lib>/steamapps/workshop/content/108600`；仅当目录存在且含**非空子目录或文件**时才选为有效工坊目录（空的残留 `108600` 会被跳过）。
+
+  4. **盘符兜底**：若上述来源没有找到有效目录，轻量枚举可用盘符 `C:`–`Z:`（不做全盘递归扫描），仅检查每个盘符顶层的：
+     - `SteamLibrary\steamapps\workshop\content\108600`
+     - `Steam\steamapps\workshop\content\108600`
+     - `Games\Steam\steamapps\workshop\content\108600`
+     - `Program Files (x86)\Steam\steamapps\workshop\content\108600`
+
+     因此 C 盘只有空残留、D 盘有真实工坊目录时，会跳过 C 并命中 D。
+
+- **可观测性**：`detect_steam_workshop()` 返回 `source`（`registry` / `libraryfolders.vdf` / `drive-fallback` / `default-steam-root` / `home-steam-root` / `not-found`）、`source_detail`、`steam_root`、`vdf_path` 与每个候选的 `exists`/`nonempty` 检查记录；`autodetect_game_directories()` 把 `workshop_source` / `workshop_detail` / `workshop_vdf` / `steam_root` 写入探测结果。界面“自动探测”在找到工坊时于提示与状态栏显示来源（如 `libraryfolders.vdf` 或 `drive-fallback`），并将详细诊断放入悬停提示。
+- **测试注入**：`detect_steam_workshop()` / `autodetect_game_directories()` 支持 `registry_roots`、`registry_reader`、`default_steam_roots`、`drive_roots` 关键字参数，便于隔离测试；`home=None` 的生产调用会启用注册表、全局默认路径与实际盘符兜底，显式传入 `home` 默认不访问真实注册表/全局盘符。`parse_libraryfolders_vdf()` 可独立解析新旧 VDF。
+- **严格只读**：仅用 `open/read/is_dir/iterdir` 读取注册表值、VDF、目录项；不写 `libraryfolders.vdf`、注册表、Steam 或游戏目录，不修改任何文件。
+
 ## 规则文件与默认值
 
 原始规则的关键内容（保持未改动）：
@@ -367,7 +396,7 @@ pz_mod_manager/
 ├── core/
 │   ├── __init__.py
 │   ├── models.py          # RulesConfig、ModInfo、FileInfo、ConflictIssue、SortResult、LogIssue 等
-│   ├── scanner.py         # 探测/扫描 108600 与本地 mods、mod.info、文件清单与 SHA-256、B42 选层、只读版本识别
+│   ├── scanner.py         # 多盘符 Steam/工坊探测（注册表+VDF+盘符兜底）、扫描、B42 选层、只读版本识别
 │   ├── checker.py         # 依赖、缺失/停用目标、手动覆盖、循环、互斥、覆盖、地图重叠
 │   ├── sorter.py          # 硬约束图、分层评分、Kahn/最小堆、锁定下标、手动顺序验证
 │   ├── log_parser.py      # 两条日志解析、堆栈分组、反查、摘要
@@ -396,6 +425,7 @@ pz_mod_manager/
 │   ├── test_manifest_diff.py   # 单机清单顺序/阻断、default.txt 备份结构与保护、Diff 解析/分类测试
 │   ├── test_order_snapshot.py  # 统一状态 snapshot schema/增量合并/自动状态任务/路径保护/Worker 读写
 │   ├── test_version_detection.py  # console/coop/version.txt/安装目录/appmanifest 版本读取
+│   ├── test_steam_detection.py    # 多盘符 VDF 新旧格式/空目录过滤/盘符兜底/来源记录
 │   ├── test_regression_checks.py
 │   └── run_regression_checks.py  # 四项 Mock 回归命令行入口
 ├── sample_data/           # 已生成的演示数据
@@ -413,6 +443,8 @@ pz_mod_manager/
 ├── docs/SHA256SUMS-v1.3.0.txt    # v1.3.0 ZIP / EXE 的 SHA-256
 ├── docs/RELEASE_NOTES_v1.4.0.md  # v1.4.0 发布说明与校验值
 ├── docs/SHA256SUMS-v1.4.0.txt    # v1.4.0 ZIP / EXE 的 SHA-256
+├── docs/RELEASE_NOTES_v1.5.0.md  # v1.5.0 发布说明与校验值
+├── docs/SHA256SUMS-v1.5.0.txt    # v1.5.0 ZIP / EXE 的 SHA-256
 └── docs/regression_results.json  # 最近一次 4/4 Mock 回归结果
 ```
 
@@ -434,7 +466,14 @@ pz_mod_manager/
 .\.venv\Scripts\pyinstaller.exe --noconfirm --clean --distpath dist --workpath build\_pyinstaller build\pz_mod_manager.spec
 ```
 
-测试覆盖 **101 个用例**：v1.3.0 的 97 项之外，v1.4.0 新增/扩展 4 项，重点是统一 `pz-mod-state/1` 快照（enabled + disabled + locked + ignored）、增量合并（新 MOD 默认未启用且不改旧顺序、已移除跳过、显式禁用恢复）、legacy `pz-mod-order/1` 兼容、`default_state_path()` 的源码/冻结路径、自动状态读写任务，以及 GUI 中“初次扫描建立基线 → 停用/拖拽/锁定/忽略自动保存 → 新增 MOD 重新扫描自动合并并提示 → 删除 MOD 跳过提示 → 正常退出后新窗口重新扫描自动恢复”的完整链路；同时保留 v1.3.0 的版本自动读取（console/coop/version.txt/安装标记/appmanifest）测试。
+测试覆盖 **110 个用例**：v1.4.0 的 101 项之外，v1.5.0 新增 9 项多盘符 Steam/工坊探测测试，覆盖新旧 VDF 与双反斜杠还原、C 盘 Steam 本体 + VDF 指向副盘库、apps 未记录 108600 仍检查库、VDF 缺失/损坏时盘符兜底、空 C 残留与 D 非空目录优先、旧版数字键 VDF、注册表/默认/用户目录优先级与异常容忍、路径去重、`not-found` 来源、`autodetect_game_directories` 来源字段，以及 Windows 注册表键读取与异常吞掉（`winreg` 模拟）。`tests/test_steam_detection.py` 使用注入的假盘符根（不写真实盘符）并保留一条真实 Windows 路径字面量解析断言。
+
+## v1.5.0 Steam 多盘符工坊探测摘要（2026-12-24）
+
+1. **Steam 根目录**：`core/scanner.py` 新增 `_windows_registry_steam_roots()`（只读 HKCU SteamPath / HKLM WOW6432Node InstallPath / HKLM InstallPath，异常静默）、`_default_steam_root_candidates()`、`_home_steam_roots()`，按注册表 → 默认路径 → home 收集并去重/规范化。
+2. **VDF 健壮解析**：新增 VDF 词法/语法解析与 `parse_libraryfolders_vdf()`；支持新版 `"path"` 块与旧版数字键映射，正确还原 `\\` 转义；`apps` 含 `"108600"` 的库高优先级，未记录 108600 的库仍检查。
+3. **候选校验与兜底**：新增 `_discover_steam_libraries()`、`_workshop_dir_state()`（仅非空的子目录/文件有效）、`_windows_drive_roots()` 与 `detect_steam_workshop()`；按库遍历 `steamapps/workshop/content/108600`，空残留跳过；未命中时 C–Z 顶层常见目录轻量兜底（不做递归）。
+4. **可观测/测试**：`detect_steam_workshop()` 返回 `source` / `source_detail` / `steam_root` / `vdf_path` / 候选检查记录；`autodetect_game_directories()` 暴露 `workshop_source` / `workshop_detail` / `workshop_vdf` / `steam_root`；UI“自动探测”显示来源与详细 tooltip。支持注入 `registry_roots` / `registry_reader` / `default_steam_roots` / `drive_roots` 做隔离测试；全程只读注册表/VDF/目录。
 
 ## v1.4.0 统一状态快照摘要（2026-12-23）
 
@@ -460,8 +499,8 @@ pz_mod_manager/
 
 - 旧版 onefile 在受限的 Windows 临时目录策略下，由 PyInstaller 引导器报 `Could not create temporary directory!`，应用代码当时尚未开始执行。现在 spec 已改为 **onedir**：`PZModManager.exe` 与 `_internal/` 一起分发，启动时无需解压到系统临时目录。
 - **规则加载已在打包版实测**：v1.0.0 曾在 `dist\PZModManager\rules.json` 放一份版本为 `1.0-external-priority-check`、framework priority=7 的临时外部规则后启动 EXE，界面 `rulesHint` 显示该外部版本并正常完成示例扫描；删除外部文件后再次启动，界面回退显示内置 `规则 v1.0`。该加载逻辑在后续版本未改动，临时外部规则已移除。
-- **v1.4.0 打包版实测**：在 `dist\PZModManager\last_state.json` 预置统一状态（启用 `CoreFramework → WeaponPack → MechanicsTweaks → ChineseAlt → MapExpansion`、禁用 `ChineseWeapons`、锁定 `ChineseAlt`）后原生启动最终 EXE（页脚显示 `PZ Mod Manager 1.4.0 · PySide6`），完成示例只读扫描；状态栏显示“**已自动恢复上次状态：启用 5、禁用 1、锁定 1。手动顺序通过全部硬约束…**”，保存/载入状态按钮启用。正常关闭后再次读取 `last_state.json`：schema 为 `pz-mod-state/1`，启用 5（`ChineseAlt` 在 `MapExpansion` 前）、禁用 `ChineseWeapons`、锁定 `ChineseAlt`，确认退出自动保存生效。验证使用的状态文件与 IME `debug.log` 已删除，不随包分发。
-- **发布包清理**：已删除构建/启动验证残留的 `debug.log`、`last_state.json`；最终 v1.4.0 目录版 160 个文件、约 108.3 MB（exe 本体 1,951,259 B，其余为 `_internal` 中的 Qt/Python 运行库与内置 `rules.json`）；最终 ZIP 160 个文件条目、44,372,372 B（约 42.3 MB），CRC 校验通过。ZIP 与发布目录中均无 `last_state.json`、`debug.log`、`__pycache__`、`.pytest_cache`、测试、示例数据、截图、文档、spec 或 `.venv`。
+- **v1.5.0 打包版实测**：Windows 原生启动最终 `dist\PZModManager\PZModManager.exe`（页脚 `PZ Mod Manager 1.5.0 · PySide6`；初始保存/载入状态禁用、版本提示“未自动识别版本，请手动确认”）。本机没有 Steam/工坊配置，点击“自动探测”安全返回“未找到工坊 108600，可手动选择或保留留空”，无崩溃/无弹窗；多盘符命中由 9 项注入式自动化测试覆盖（测试不写真实盘符/注册表）。验证用 `debug.log` 已删除。
+- **发布包清理**：已删除构建/启动验证残留的 `debug.log`、`last_state.json`；最终 v1.5.0 目录版 160 个文件、约 108.3 MB（exe 本体 1,961,042 B，其余为 `_internal` 中的 Qt/Python 运行库与内置 `rules.json`）；最终 ZIP 160 个文件条目、44,382,352 B（约 42.3 MB），CRC 校验通过。ZIP 与发布目录中均无 `last_state.json`、`debug.log`、`__pycache__`、`.pytest_cache`、测试、示例数据、截图、文档、spec 或 `.venv`。
 - `debug.log` 是当前系统输入法（搜狗 IME）在窗口获得焦点时写入启动目录的第三方诊断日志，不是本程序生成，也不参与运行；若你本机再次启动后它出现在 `dist\PZModManager\`，重新压缩前删除即可，不要把它当作发布文件。
 - `build/pz_mod_manager.spec` 只定义 onedir 构建；不再分发会触发临时目录解压问题的 onefile exe。修改代码后按上面的 PyInstaller 命令重建，再整体分发 `dist/PZModManager/` 文件夹或重新压缩。
 
@@ -487,7 +526,7 @@ pz_mod_manager/
 | 高风险文件覆盖 + `translate/` 不误报 | PASS | `issues` 的 `media/lua/server/items/distributions.lua` 报 ERROR（ConflictCoreA / NeedsMissing / ConflictCoreB）；`valid` 的 3 个模组共享原始翻译路径，但待检清单 0、翻译类 FILE_OVERWRITE 0 |
 | 锁定后智能排序 | PASS | 手动把 ChineseAlt 移到 MapExpansion 前；锁定 ChineseAlt 后智能排序保持其在第 4 位（`locked_ids=['ChineseAlt']`）；解锁后恢复 MapExpansion → ChineseAlt |
 
-v1.0.0 验收记录：`pytest -q` → **63 passed**；`tests/run_regression_checks.py` → **4/4 PASS**。当前 v1.4.0 全量测试结果见上方“测试与构建”和发布说明。
+v1.0.0 验收记录：`pytest -q` → **63 passed**；`tests/run_regression_checks.py` → **4/4 PASS**。当前 v1.5.0 全量测试结果见上方“测试与构建”和发布说明。
 
 ## 已知边界
 
@@ -500,7 +539,7 @@ v1.0.0 验收记录：`pytest -q` → **63 passed**；`tests/run_regression_chec
 
 ---
 
-PZ Mod Manager 1.4.0 · PySide6 · 全程本地离线
+PZ Mod Manager 1.5.0 · PySide6 · 全程本地离线
 
 
 

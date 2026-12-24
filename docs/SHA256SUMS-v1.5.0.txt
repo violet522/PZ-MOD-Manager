@@ -1,0 +1,2 @@
+53b6fbbe921a20d090d6b96ed76c8c30e121fc862d93377399dbddbe21ca5a96  PZModManager-windows-x64.zip
+a58090ba1e085ea2f3266c2ec84cf5f9ac95c6a0c5f9f5c7330212202d60262d  PZModManager.exe
