@@ -73,6 +73,8 @@ class LogView(QWidget):
         self._result = LogParseResult()
         self._visible: list[LogIssue] = []
         self._has_result = False
+        self._data_version = 0
+        self._data_signature: tuple | None = None
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -281,6 +283,12 @@ class LogView(QWidget):
     def set_result(self, result: LogParseResult) -> None:
         self._result = result
         self._has_result = True
+        signature = self._result_signature(result)
+        if signature == self._data_signature:
+            # 数据未变化（例如切 Tab 再次同步）：跳过统计/分类/树重建。
+            return
+        self._data_signature = signature
+        self._data_version += 1
         self.stat_total.set_value(str(len(result.issues)))
         self.stat_error.set_value(str(result.error_count))
         self.stat_warn.set_value(str(result.warn_count))
@@ -303,10 +311,39 @@ class LogView(QWidget):
         self.category_combo.blockSignals(False)
         self._refresh_tree()
 
+    @property
+    def data_version(self) -> int:
+        return self._data_version
+
+    @staticmethod
+    def _result_signature(result: LogParseResult) -> tuple:
+        return (
+            tuple(
+                (
+                    issue.source_file,
+                    issue.line_no,
+                    issue.severity,
+                    issue.category,
+                    issue.message,
+                    issue.matched_text,
+                    issue.stack_trace,
+                    tuple(issue.related_mod_ids),
+                    tuple(issue.related_mod_uids),
+                )
+                for issue in result.issues
+            ),
+            tuple(result.scanned_files),
+            tuple(result.missing_files),
+        )
+
     def clear_result(self) -> None:
         """新扫描开始后清空旧日志结果，避免把旧日志关联到新的 MOD 清单。"""
+        if not self._has_result and self._data_signature is None:
+            return
         self._result = LogParseResult()
         self._has_result = False
+        self._data_signature = None
+        self._data_version += 1
         self._current_issue = None
         self.stat_total.set_value("0")
         self.stat_error.set_value("0")

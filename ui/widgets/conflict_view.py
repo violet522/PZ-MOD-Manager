@@ -153,6 +153,8 @@ class ConflictView(QWidget):
         self._result = CheckResult()
         self._issues: list[ConflictIssue] = []
         self._cards: list[ConflictCard] = []
+        self._data_version = 0
+        self._data_signature: tuple | None = None
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -225,10 +227,41 @@ class ConflictView(QWidget):
         return label
 
     def set_result(self, result: CheckResult) -> None:
+        signature = self._result_signature(result)
+        if signature == self._data_signature:
+            # 数据未变化（例如切 Tab 再次同步）：跳过清空/重建卡片等重绘开销。
+            self._result = result
+            return
         self._result = result
+        self._data_signature = signature
+        self._data_version += 1
         self._issues = result.sorted_issues()
         self._update_count_label()
         self._refresh_cards()
+
+    @property
+    def data_version(self) -> int:
+        return self._data_version
+
+    @staticmethod
+    def _result_signature(result: CheckResult) -> tuple:
+        return tuple(
+            (
+                issue.code,
+                issue.severity,
+                issue.title,
+                issue.message,
+                issue.group_key,
+                tuple(issue.mod_ids),
+                tuple(issue.mod_uids),
+                tuple(issue.paths),
+                issue.details,
+                issue.ignored,
+                issue.winner_uid,
+                issue.ranking_uncertain,
+            )
+            for issue in result.sorted_issues()
+        )
 
     def set_issues(self, issues: list[ConflictIssue]) -> None:
         result = CheckResult(issues=list(issues))

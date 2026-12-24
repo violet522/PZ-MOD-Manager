@@ -143,6 +143,7 @@ def analysis_core(
     mode: str = "auto",
     base_order_uids: list[str] | None = None,
     locked_uids: list[str] | None = None,
+    overlap_cache: dict | None = None,
     progress: Callable[[str, float], None] | None = None,
 ) -> AnalysisResult:
     """排序/验证 + 冲突检查 + 服务端片段预览（纯计算 + 可能的重算）。"""
@@ -170,6 +171,7 @@ def analysis_core(
         enabled_uids,
         ignored_keys=ignored_list,
         order_ids=sort_result.order,
+        overlap_cache=overlap_cache,
     )
     progress("正在生成服务端配置预览…", 0.78)
     config_text = ""
@@ -240,6 +242,7 @@ def scan_task(
     rules_override: RulesConfig | None = None,
     *,
     auto_detect_empty: bool = False,
+    overlap_cache: dict | None = None,
 ) -> Callable[[Callable[[str, float], None], Callable[[], bool]], ScanAnalysis]:
     """返回可交给 TaskManager 的扫描闭包（内部完成 load→scan→sort→check）。"""
 
@@ -278,6 +281,7 @@ def scan_task(
             rules,
             enabled,
             mode="auto",
+            overlap_cache=overlap_cache,
             progress=analysis_progress,
         )
         return ScanAnalysis(scan_result=scan_result, rules=rules, analysis=analysis)
@@ -294,6 +298,7 @@ def reanalysis_task(
     mode: str = "auto",
     base_order_uids: list[str] | None = None,
     locked_uids: list[str] | None = None,
+    overlap_cache: dict | None = None,
 ) -> Callable[[Callable[[str, float], None], Callable[[], bool]], AnalysisResult]:
     def run(progress: Callable[[str, float], None], cancel: Callable[[], bool]) -> AnalysisResult:
         if cancel():
@@ -310,6 +315,7 @@ def reanalysis_task(
             mode=mode,
             base_order_uids=base_order_uids,
             locked_uids=locked_uids,
+            overlap_cache=overlap_cache,
             progress=inner,
         )
         if cancel():

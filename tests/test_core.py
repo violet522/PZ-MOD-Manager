@@ -10,13 +10,14 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from core.checker import check_mods
+from core.checker import _build_overlap_indexes, check_mods
 from core.exporter import (
     build_report_data,
     collect_protected_roots,
@@ -606,6 +607,85 @@ class IssueDetectionTests(FixtureBase):
         self.assertTrue(overwrite2.details.count("SHA-256") >= 2)
         self.assertGreater(len(overwrite2.details), 20)
         self.assertIsNotNone(issue.locus_uid)
+
+    def test_overlap_index_cache_reused_across_reorder_and_recomputed_on_enabled_change(self) -> None:
+        cache: dict = {}
+        order1 = list(self.sort.order)
+        order2 = list(reversed(order1))
+        with patch(
+            "core.checker._build_overlap_indexes", wraps=_build_overlap_indexes
+        ) as builder:
+            cached1 = check_mods(
+                self.scan.mods,
+                self.rules,
+                self.enabled,
+                order_ids=order1,
+                overlap_cache=cache,
+            )
+            cached2 = check_mods(
+                self.scan.mods,
+                self.rules,
+                self.enabled,
+                order_ids=order2,
+                overlap_cache=cache,
+            )
+        # 同一 enabled 列表下仅首次构建文件/地图索引；调序只重算 ranks/胜者/文案。
+        self.assertEqual(builder.call_count, 1)
+        self.assertEqual(len(cache), 1)
+        cache_key = next(iter(cache))
+        self.assertEqual(cache_key[0], id(self.scan.mods))
+        self.assertEqual(cache_key[1], id(self.rules))
+        self.assertEqual(cache_key[2], tuple(self.enabled))
+        self.assertIn("file_groups", cache[cache_key])
+        self.assertIn("map_folders", cache[cache_key])
+        self.assertIn("lot_headers", cache[cache_key])
+
+        uncached1 = check_mods(
+            self.scan.mods, self.rules, self.enabled, order_ids=order1
+        )
+        uncached2 = check_mods(
+            self.scan.mods, self.rules, self.enabled, order_ids=order2
+        )
+        self.assertEqual(cached1, uncached1)
+        self.assertEqual(cached2, uncached2)
+
+        def winner(check, code: str, path_fragment: str) -> str:
+            issue = next(
+                item
+                for item in check.issues
+                if item.code == code and path_fragment in item.paths[0]
+            )
+            return issue.winner_uid
+
+        self.assertNotEqual(
+            winner(cached1, ISSUE_FILE_OVERWRITE, "distributions.lua"),
+            winner(cached2, ISSUE_FILE_OVERWRITE, "distributions.lua"),
+        )
+        self.assertEqual(
+            winner(cached2, ISSUE_FILE_OVERWRITE, "distributions.lua"),
+            winner(uncached2, ISSUE_FILE_OVERWRITE, "distributions.lua"),
+        )
+
+        # enabled 集合变化（例如停用一个 MOD）必须重建索引，不能误用旧缓存。
+        removed_uid = self.by_id(self.scan.mods, "MapNorthPatch").uid
+        subset = [uid for uid in self.enabled if uid != removed_uid]
+        subset_order = [mod_id for mod_id in order1 if mod_id != "MapNorthPatch"]
+        with patch(
+            "core.checker._build_overlap_indexes", wraps=_build_overlap_indexes
+        ) as subset_builder:
+            cached_subset = check_mods(
+                self.scan.mods,
+                self.rules,
+                subset,
+                order_ids=subset_order,
+                overlap_cache=cache,
+            )
+        self.assertEqual(subset_builder.call_count, 1)
+        self.assertEqual(len(cache), 2)
+        uncached_subset = check_mods(
+            self.scan.mods, self.rules, subset, order_ids=subset_order
+        )
+        self.assertEqual(cached_subset, uncached_subset)
 
     def test_map_overlap_reports_folder_and_real_cell_overlap(self) -> None:
         overlap = self.issues_by_code[ISSUE_MAP_OVERLAP]

@@ -22,9 +22,22 @@ if str(PROJECT_ROOT) not in sys.path:
 from PySide6.QtCore import QEventLoop, QModelIndex, QPoint, Qt
 from PySide6.QtGui import QFont
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import (
+    QApplication,
+    QHeaderView,
+    QPushButton,
+    QStyleOptionViewItem,
+)
 
-from core.models import ISSUE_INCOMPATIBLE, LogParseResult, load_rules
+from core.checker import _build_overlap_indexes
+from core.models import (
+    ISSUE_INCOMPATIBLE,
+    CheckResult,
+    ConflictIssue,
+    LogIssue,
+    LogParseResult,
+    load_rules,
+)
 from core.exporter import render_default_backup
 from core.order_snapshot import build_order_snapshot
 from core.reference import render_diff_markdown
@@ -33,11 +46,13 @@ from core.sorter import sort_mods
 from tests.generate_mock_mods import generate_mock_data
 from ui.main_window import MainWindow
 from ui.widgets.diff_dialog import DiffDialog
+from ui.widgets.log_view import LogView
 from ui.widgets.mod_table import (
     COL_ENABLED,
     COL_LOCK,
     COL_MOD,
     ROW_DATA_ROLE,
+    ModTableDelegate,
     ModTableModel,
 )
 from ui.widgets.rules_dialog import RulesDialog
@@ -122,7 +137,14 @@ class GuiFixture(unittest.TestCase):
         _settle(self.app, 120)
 
     def wait_analysis(self, window: MainWindow) -> None:
-        ok = _wait_until(self.app, lambda: not window._analysis_job and not window._scan_job, 15.0)
+        ok = _wait_until(
+            self.app,
+            lambda: not window._analysis_job
+            and not window._scan_job
+            and not window._order_debounce_timer.isActive()
+            and window._pending_order_uids is None,
+            15.0,
+        )
         self.assertTrue(ok, window.status_label.text())
         _settle(self.app, 60)
 
@@ -1092,13 +1114,18 @@ class OrderSnapshotAndVersionUiTests(GuiFixture):
         detected: dict[str, str],
         *,
         target_version: str | None = None,
+        explicit_workshop: bool = True,
     ) -> MainWindow:
         base = self.sample / "valid"
-        initial = {
-            "workshop": str(base / "workshop" / "108600"),
-            "local": str(base / "local" / "mods"),
-            "log_path": "",
-        }
+        initial = (
+            {
+                "workshop": str(base / "workshop" / "108600"),
+                "local": str(base / "local" / "mods"),
+                "log_path": "",
+            }
+            if explicit_workshop
+            else {"log_path": ""}
+        )
         if target_version is not None:
             initial["target_version"] = target_version
         with patch("ui.workers.autodetect_game_directories", return_value=detected):
@@ -1153,6 +1180,8 @@ class OrderSnapshotAndVersionUiTests(GuiFixture):
             and not window._auto_state_job
             and not window._autosave_job
             and window._pending_autosave is None
+            and not window._order_debounce_timer.isActive()
+            and window._pending_order_uids is None
             and window._analysis is not None
             and (state_path is None or state_path.is_file()),
             timeout,
@@ -1626,6 +1655,245 @@ class OrderSnapshotAndVersionUiTests(GuiFixture):
         self.assertIn("drive_fallback", window.source_bar.source_hint.text())
         self.assertIn("D:\\SteamLibrary", window.source_bar.source_hint.toolTip())
         self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
+        window.close()
+
+    def test_workshop_source_persists_across_bootstrap_and_scan(self) -> None:
+        base = self.sample / "valid"
+        detail = (
+            "注册表 Steam 根目录 C:\\Program Files (x86)\\Steam 的 "
+            "libraryfolders.vdf（C:\\Program Files (x86)\\Steam\\steamapps\\libraryfolders.vdf）"
+            " → D:\\SteamLibrary\\steamapps\\workshop\\content\\108600"
+        )
+        detected = {
+            "workshop": str(base / "workshop" / "108600"),
+            "workshop_source": "libraryfolders.vdf",
+            "workshop_detail": detail,
+            "local": str(base / "local" / "mods"),
+            "logs": str(base / "local" / "mods"),
+            "zomboid_dir": str(base / "local" / "mods"),
+            "game_version": "",
+            "game_version_source": "",
+            "game_version_path": "",
+        }
+        window = self._make_window_without_cli_version(
+            detected, explicit_workshop=False
+        )
+        try:
+            self.assertEqual(window._workshop_source, "libraryfolders.vdf")
+            self.assertIn("工坊来源：libraryfolders.vdf", window.status_label.text())
+            self.assertIn("libraryfolders.vdf", window.source_bar.source_hint.text())
+            self.assertIn(detail, window.source_bar.source_hint.toolTip())
+            window.source_bar.scan_button.click()
+            ok = _wait_until(
+                self.app,
+                lambda: not window._scan_job
+                and not window._analysis_job
+                and window._analysis is not None,
+                20.0,
+            )
+            self.assertTrue(ok, window.status_label.text())
+            _settle(self.app, 140)
+            # 扫描完成后的状态与悬停诊断仍保留来源，不会因刷新状态而丢失。
+            self.assertIn("扫描完成", window.status_label.text())
+            self.assertIn("工坊来源：libraryfolders.vdf", window.status_label.text())
+            self.assertIn(detail, window.status_label.toolTip())
+            self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
+        finally:
+            window.close()
+
+
+class UiPerformanceAndObservabilityTests(GuiFixture):
+    def test_tone_dedupe_skips_restyle_but_updates_text(self) -> None:
+        window = self.make_window("valid")
+        before = window._status_tone_polish_count
+        window._set_status("状态文字一", "busy")
+        after_busy = window._status_tone_polish_count
+        self.assertEqual(after_busy, before + 1)
+        self.assertEqual(window.status_dot.property("tone"), "busy")
+        window._set_status("状态文字二", "busy")
+        self.assertEqual(window._status_tone_polish_count, after_busy)
+        self.assertEqual(window.status_label.text(), "状态文字二")
+        window._set_status("状态文字三", "error")
+        self.assertEqual(window._status_tone_polish_count, after_busy + 1)
+        self.assertEqual(window.status_dot.property("tone"), "error")
+        self.assertEqual(window.status_label.text(), "状态文字三")
+        window.close()
+
+    def test_view_data_versions_skip_unchanged_and_refresh_on_change(self) -> None:
+        window = self.make_window("valid")
+        self.scan_window(window)
+        conflict_version = window.conflict_view.data_version
+        self.assertGreaterEqual(conflict_version, 1)
+        # 切到冲突页再切回：数据未变化，不重建卡片。
+        window.tabs.setCurrentIndex(1)
+        self.app.processEvents()
+        self.assertEqual(window.conflict_view.data_version, conflict_version)
+        window.tabs.setCurrentIndex(0)
+        window.tabs.setCurrentIndex(1)
+        self.app.processEvents()
+        self.assertEqual(window.conflict_view.data_version, conflict_version)
+        self.assertEqual(
+            window.conflict_view.visible_count(),
+            len(window._analysis.check_result.active_issues),
+        )
+        # 相同内容的新对象也不重建；内容变化才递增版本。
+        window.conflict_view.set_result(window._analysis.check_result)
+        self.assertEqual(window.conflict_view.data_version, conflict_version)
+        window.conflict_view.set_result(
+            CheckResult(
+                issues=[
+                    ConflictIssue(
+                        code=ISSUE_INCOMPATIBLE,
+                        severity="ERROR",
+                        title="测试诊断",
+                        message="数据版本变化时应重建",
+                        group_key="test:version-change",
+                    )
+                ]
+            )
+        )
+        self.assertEqual(window.conflict_view.data_version, conflict_version + 1)
+        window.conflict_view.set_result(window._analysis.check_result)
+        self.assertEqual(window.conflict_view.data_version, conflict_version + 2)
+
+        log_issue = LogIssue(
+            source_file="console.txt",
+            line_no=12,
+            severity="ERROR",
+            category="Lua",
+            message="attempted index nil",
+            related_mod_ids=["CoreFramework"],
+        )
+        log_result = LogParseResult(issues=[log_issue], scanned_files=["console.txt"])
+        log_view = LogView()
+        log_view.set_result(log_result)
+        log_version = log_view.data_version
+        self.assertEqual(log_version, 1)
+        log_view.set_result(log_result)
+        self.assertEqual(log_view.data_version, log_version)
+        changed_result = LogParseResult(
+            issues=[
+                LogIssue(
+                    source_file="console.txt",
+                    line_no=12,
+                    severity="ERROR",
+                    category="Lua",
+                    message="attempted index nil (changed)",
+                    related_mod_ids=["CoreFramework"],
+                )
+            ],
+            scanned_files=["console.txt"],
+        )
+        log_view.set_result(changed_result)
+        self.assertEqual(log_view.data_version, log_version + 1)
+        # 主窗口日志 Tab 复用同样的数据版本：相同结果切 Tab 不重建。
+        window._log_result = changed_result
+        window.log_view.set_result(changed_result)
+        before_tab = window.log_view.data_version
+        window.tabs.setCurrentIndex(2)
+        self.app.processEvents()
+        window.tabs.setCurrentIndex(0)
+        window.tabs.setCurrentIndex(2)
+        self.app.processEvents()
+        self.assertEqual(window.log_view.data_version, before_tab)
+        log_view.clear_result()
+        self.assertEqual(log_view.data_version, log_version + 2)
+        log_view.clear_result()
+        self.assertEqual(log_view.data_version, log_version + 2)
+        log_view.close()
+        window.close()
+
+    def test_uniform_row_heights_and_delegate_paint_caches(self) -> None:
+        window = self.make_window("valid")
+        self.scan_window(window)
+        view = window.table
+        self.assertTrue(view.uniformRowHeights())
+        header = view.verticalHeader()
+        self.assertEqual(header.sectionResizeMode(0), QHeaderView.ResizeMode.Fixed)
+        self.assertEqual(header.defaultSectionSize(), 64)
+        heights = [view.rowHeight(row) for row in range(view.model().rowCount())]
+        self.assertTrue(heights)
+        self.assertEqual(len(set(heights)), 1)
+
+        option = QStyleOptionViewItem()
+        option.font = QFont("Microsoft YaHei UI", 10)
+        first = ModTableDelegate._base_font(option, 10.0, QFont.Weight.DemiBold)
+        second = ModTableDelegate._base_font(option, 10.0, QFont.Weight.DemiBold)
+        other = ModTableDelegate._base_font(option, 8.4, QFont.Weight.Normal)
+        self.assertIs(first, second)
+        self.assertIsNot(first, other)
+        window.close()
+
+    def test_order_change_debounces_and_reuses_overlap_cache(self) -> None:
+        window = self.make_window("valid")
+        self.scan_window(window)
+        self.assertEqual(window._order_debounce_ms, 150)
+        # 初始 scan_task 已用默认启用集填充重叠索引缓存。
+        self.assertEqual(len(window._overlap_cache), 1)
+        initial_keys = set(window._overlap_cache)
+        initial_analysis = window._analysis
+        model = window.mod_model
+        by_id = {mod.mod_id: mod for mod in window._scan_result.mods}
+        calls: list[list[str]] = []
+        original_start = window._start_analysis
+
+        def counted_start(**kwargs):
+            calls.append(list(kwargs.get("base_order_uids", [])))
+            return original_start(**kwargs)
+
+        window._start_analysis = counted_start  # type: ignore[method-assign]
+        # 第一次拖动：ChineseAlt 移到 MapExpansion 前（合法手动顺序）。
+        cn_uid = by_id["ChineseAlt"].uid
+        mime = model.mimeData([model.index(model.row_of_uid(cn_uid), COL_MOD)])
+        self.assertIsNotNone(mime)
+        self.assertTrue(
+            model.dropMimeData(mime, Qt.DropAction.MoveAction, 3, 0, QModelIndex())
+        )
+        self.assertTrue(window._order_debounce_timer.isActive())
+        self.assertEqual(window._analysis_job, "")
+        self.assertEqual(window._pending_order_uids, model.enabled_uids_in_order())
+        # 第二次拖动（仍在防抖窗口内）：ChineseAlt 移到末尾；只保留最新行序。
+        mime2 = model.mimeData([model.index(model.row_of_uid(cn_uid), COL_MOD)])
+        self.assertIsNotNone(mime2)
+        self.assertTrue(
+            model.dropMimeData(mime2, Qt.DropAction.MoveAction, 6, 0, QModelIndex())
+        )
+        expected_order = model.enabled_uids_in_order()
+        self.assertEqual(
+            expected_order,
+            [
+                by_id["CoreFramework"].uid,
+                by_id["WeaponPack"].uid,
+                by_id["MechanicsTweaks"].uid,
+                by_id["MapExpansion"].uid,
+                by_id["ChineseWeapons"].uid,
+                by_id["ChineseAlt"].uid,
+            ],
+        )
+        self.assertEqual(calls, [])
+        self.assertTrue(window._order_debounce_timer.isActive())
+        self.assertEqual(window._pending_order_uids, expected_order)
+        # 150ms 后仅提交一次 manual reanalysis；同 enabled_uids 复用重叠索引缓存。
+        with patch(
+            "core.checker._build_overlap_indexes", wraps=_build_overlap_indexes
+        ) as builder:
+            ok = _wait_until(
+                self.app,
+                lambda: not window._order_debounce_timer.isActive()
+                and not window._analysis_job
+                and window._pending_order_uids is None
+                and window._analysis is not initial_analysis,
+                20.0,
+            )
+            self.assertTrue(ok, window.status_label.text())
+            _settle(self.app, 120)
+            self.assertEqual(builder.call_count, 0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0], expected_order)
+        self.assertIsNotNone(window._analysis)
+        self.assertTrue(window._analysis.sort_result.ok)
+        self.assertEqual(window._analysis.order_uids, expected_order)
+        self.assertEqual(set(window._overlap_cache), initial_keys)
         window.close()
 
 

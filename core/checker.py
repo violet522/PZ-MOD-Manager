@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import Iterable, Sequence
+from typing import Any, Iterable, MutableMapping, Sequence
 
 from .models import (
     ISSUE_CYCLE,
@@ -34,6 +34,65 @@ def _human_size(size: int) -> str:
     if size < 1024 * 1024:
         return f"{size / 1024:.1f} KB"
     return f"{size / (1024 * 1024):.1f} MB"
+
+
+def _build_overlap_indexes(
+    valid_enabled: Sequence[ModInfo], rules: RulesConfig
+) -> dict[str, Any]:
+    """一次性整理文件/地图重叠检查所需的元数据索引（只读、无排序结果依赖）。
+
+    索引仅取决于“启用的 MOD 列表及其文件元数据 + 规则”。调序（order_ids）
+    只影响 ``ranks`` 与胜负/顺序文案，不改变这些分组；因此 ``check_mods`` 可按
+    enabled 列表缓存本索引，避免每次拖拽排序都重新遍历所有 ``mod.files``。
+    """
+    by_path: dict[str, list[tuple[str, str, str, int]]] = defaultdict(list)
+    for mod in valid_enabled:
+        for file_info in mod.files:
+            # 再次按当前规则过滤：纯翻译目录等 ignore_path_substrings 永远不参与覆盖冲突。
+            if not is_conflict_candidate(file_info.rel_path, rules):
+                continue
+            by_path[file_info.rel_path.casefold()].append(
+                (mod.uid, file_info.rel_path, file_info.sha256, file_info.size)
+            )
+    file_groups = tuple(
+        (folded_path, tuple(entries))
+        for folded_path, entries in sorted(by_path.items())
+        if len(entries) >= 2
+    )
+
+    map_folders: dict[str, list[tuple[str, tuple[str, ...]]]] = defaultdict(list)
+    lot_headers: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    for mod in valid_enabled:
+        per_folder: dict[str, list[tuple[str, str]]] = defaultdict(list)
+        for file_info in mod.files:
+            rel_path = file_info.rel_path.replace("\\", "/")
+            if not is_conflict_candidate(rel_path, rules):
+                continue
+            parts = rel_path.split("/")
+            lowered = [part.casefold() for part in parts]
+            if len(lowered) >= 4 and lowered[0] == "media" and lowered[1] == "maps":
+                map_name = parts[2]
+                per_folder[map_name.casefold()].append((map_name, rel_path))
+            if lowered and lowered[-1].endswith(".lotheader") and len(parts) >= 2:
+                stem = PureStem.from_path(parts[-1])
+                lot_headers[stem.casefold()].append((mod.uid, rel_path))
+        for folder_key, items in per_folder.items():
+            map_folders[folder_key].append(
+                (mod.uid, tuple(path for _name, path in items))
+            )
+    return {
+        "file_groups": file_groups,
+        "map_folders": tuple(
+            (folder_key, tuple(entries))
+            for folder_key, entries in sorted(map_folders.items())
+            if len(entries) >= 2
+        ),
+        "lot_headers": tuple(
+            (stem, tuple(entries))
+            for stem, entries in sorted(lot_headers.items())
+            if len({uid for uid, _path in entries}) >= 2
+        ),
+    }
 
 
 def _unique(values: Iterable[str]) -> list[str]:
@@ -79,6 +138,8 @@ def check_mods(
     enabled_uids: Iterable[str] | None = None,
     ignored_keys: Iterable[str] | None = None,
     order_ids: Sequence[str] | None = None,
+    *,
+    overlap_cache: MutableMapping[tuple[Any, ...], dict[str, Any]] | None = None,
 ) -> CheckResult:
     """对已启用模组运行全部静态检查并返回问题列表。
 
@@ -87,6 +148,7 @@ def check_mods(
     """
     from .sorter import sort_mods  # 延迟导入，保持模块依赖方向简单
 
+    mods_source = mods
     mods = list(mods)
     mods_by_uid = {mod.uid: mod for mod in mods}
     if enabled_uids is None:
@@ -430,20 +492,39 @@ def check_mods(
         if ranking_uncertain
         else ""
     )
-    by_path: dict[str, list[tuple[ModInfo, object]]] = defaultdict(list)
-    for mod in valid_enabled:
-        for file_info in mod.files:
-            # 再次按当前规则过滤：纯翻译目录等 ignore_path_substrings 永远不参与覆盖冲突。
-            if not is_conflict_candidate(file_info.rel_path, rules):
-                continue
-            by_path[file_info.rel_path.casefold()].append((mod, file_info))
+    # 文件覆盖/地图重叠的原始分组只依赖启用列表与文件元数据，按启用 UID 列表缓存；
+    # 每次调序只重算 ranks、胜者与顺序文案，不再遍历 mod.files。
+    overlap_indexes: dict[str, Any]
+    if overlap_cache is not None:
+        cache_key = (
+            id(mods_source),
+            id(rules),
+            tuple(mod.uid for mod in valid_enabled),
+        )
+        cached = overlap_cache.get(cache_key)
+        if cached is None:
+            cached = _build_overlap_indexes(valid_enabled, rules)
+            # 持有源对象引用，避免 id() 复用造成误命中；限制缓存条目数。
+            cached["_mods_ref"] = mods_source
+            cached["_rules_ref"] = rules
+            if len(overlap_cache) >= 32:
+                overlap_cache.pop(next(iter(overlap_cache)), None)
+            overlap_cache[cache_key] = cached
+        overlap_indexes = cached
+    else:
+        overlap_indexes = _build_overlap_indexes(valid_enabled, rules)
 
-    for folded_path, entries in sorted(by_path.items()):
+    for _folded_path, raw_entries in overlap_indexes["file_groups"]:
+        entries = [
+            (mods_by_uid[uid], rel_path, sha256, size)
+            for uid, rel_path, sha256, size in raw_entries
+            if uid in mods_by_uid
+        ]
         if len(entries) < 2:
             continue
         entries.sort(key=lambda entry: (ranks.get(entry[0].uid, 10**9), entry[0].uid))
-        rel_path = entries[0][1].rel_path  # type: ignore[attr-defined]
-        hashes = {entry[1].sha256 for entry in entries}  # type: ignore[attr-defined]
+        rel_path = entries[0][1]
+        hashes = {entry[2] for entry in entries}
         identical = len(hashes) == 1
         if identical:
             severity = SEVERITY_INFO
@@ -470,15 +551,19 @@ def check_mods(
             title += " · 排名不确定"
             message += uncertainty_note
         ranked_entries = sorted(
-            entries, key=lambda entry: (ranks.get(entry[0].uid, 10**9), entry[0].display_name.casefold())
+            entries,
+            key=lambda entry: (
+                ranks.get(entry[0].uid, 10**9),
+                entry[0].display_name.casefold(),
+            ),
         )
         winner = ranked_entries[-1]
         lines: list[str] = []
-        for mod, info in ranked_entries:
+        for mod, _path, sha256, size in ranked_entries:
             mark = " ← 最后加载 / 生效" if mod.uid == winner[0].uid else ""
             lines.append(
-                f"{mod.mod_id} · {mod.display_name} — {_human_size(info.size)} · "
-                f"SHA-256 {info.sha256[:12]}…{mark}"  # type: ignore[attr-defined]
+                f"{mod.mod_id} · {mod.display_name} — {_human_size(size)} · "
+                f"SHA-256 {sha256[:12]}…{mark}"
             )
         issues.append(
             ConflictIssue(
@@ -486,7 +571,7 @@ def check_mods(
                 severity=severity,
                 title=title,
                 message=message,
-                group_key=f"file:{folded_path}",
+                group_key=f"file:{_folded_path}",
                 mod_ids=[entry[0].mod_id for entry in ranked_entries],
                 mod_uids=[entry[0].uid for entry in ranked_entries],
                 paths=[rel_path],
@@ -497,32 +582,18 @@ def check_mods(
         )
 
     # ------------------------------------------------------------------ 地图重叠
-    map_folders: dict[str, list[tuple[ModInfo, list[str]]]] = defaultdict(list)
-    lot_headers: dict[str, list[tuple[ModInfo, str]]] = defaultdict(list)
-    for mod in valid_enabled:
-        per_folder: dict[str, list[tuple[str, str]]] = defaultdict(list)
-        for file_info in mod.files:
-            rel_path = file_info.rel_path.replace("\\", "/")
-            if not is_conflict_candidate(rel_path, rules):
-                continue
-            parts = rel_path.split("/")
-            lowered = [part.casefold() for part in parts]
-            if len(lowered) >= 4 and lowered[0] == "media" and lowered[1] == "maps":
-                map_name = parts[2]
-                folder_key = map_name.casefold()
-                per_folder[folder_key].append((map_name, rel_path))
-            if lowered and lowered[-1].endswith(".lotheader") and len(parts) >= 2:
-                stem = PureStem.from_path(parts[-1])
-                lot_headers[stem.casefold()].append((mod, rel_path))
-        for folder_key, items in per_folder.items():
-            map_folders[folder_key].append((mod, [path for _name, path in items]))
-
     folder_overlap_mods: dict[str, set[str]] = {}
-    for folder_key, entries in sorted(map_folders.items()):
+    for folder_key, raw_entries in overlap_indexes["map_folders"]:
+        entries = [
+            (mods_by_uid[uid], list(paths))
+            for uid, paths in raw_entries
+            if uid in mods_by_uid
+        ]
         if len(entries) < 2:
             continue
         ranked_entries = sorted(
-            entries, key=lambda entry: (ranks.get(entry[0].uid, 10**9), entry[0].uid)
+            entries,
+            key=lambda entry: (ranks.get(entry[0].uid, 10**9), entry[0].uid),
         )
         winner = ranked_entries[-1][0]
         map_name = PureStem.from_path(ranked_entries[0][1][0].split("/")[2])
@@ -554,7 +625,12 @@ def check_mods(
             )
         )
 
-    for stem, entries in sorted(lot_headers.items()):
+    for stem, raw_entries in overlap_indexes["lot_headers"]:
+        entries = [
+            (mods_by_uid[uid], rel_path)
+            for uid, rel_path in raw_entries
+            if uid in mods_by_uid
+        ]
         mods_in_cell = {mod.uid: mod for mod, _path in entries}
         if len(mods_in_cell) < 2:
             continue

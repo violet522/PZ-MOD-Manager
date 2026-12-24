@@ -163,6 +163,18 @@ class MainWindow(QMainWindow):
         self._pending_order_notice = ""
         self._pending_order_notice_missing = False
         self._pending_disabled_uids: list[str] = []
+        self._overlap_cache: dict = {}
+        self._pending_order_uids: list[str] | None = None
+        self._order_debounce_ms = 150
+        self._order_debounce_timer = QTimer(self)
+        self._order_debounce_timer.setSingleShot(True)
+        self._order_debounce_timer.setInterval(self._order_debounce_ms)
+        self._order_debounce_timer.timeout.connect(self._on_order_debounce_timeout)
+        self._status_tone = ""
+        self._status_tone_polish_count = 0
+        self._workshop_source = ""
+        self._workshop_detail = ""
+        self._detected_workshop_path = ""
         self._autosave_job = ""
         self._pending_autosave: dict[str, Any] | None = None
         self._auto_state_job = ""
@@ -259,6 +271,8 @@ class MainWindow(QMainWindow):
         lp_layout.setSpacing(0)
         lp_layout.addWidget(self.log_view)
         self.tabs.addTab(logs_page, "日志诊断")
+        # 切 Tab 时按数据版本检查：数据未变时视图直接跳过重建。
+        self.tabs.currentChanged.connect(self._on_tab_changed)
         body_layout.addWidget(self.tabs, 1)
         root.addWidget(body, 1)
 
@@ -469,11 +483,68 @@ class MainWindow(QMainWindow):
     def _set_status(self, text: str, tone: str = "info") -> None:
         self.status_label.setText(text)
         self.status_label.setToolTip(text)
+        # tone 未变化时只更新文字，跳过 QSS 的 unpolish/polish 与重绘。
+        if tone == self._status_tone and self.status_dot.property("tone") == tone:
+            return
+        self._status_tone = tone
+        self._status_tone_polish_count += 1
         self.status_dot.setProperty("tone", tone)
         style = self.status_dot.style()
         style.unpolish(self.status_dot)
         style.polish(self.status_dot)
         self.status_dot.update()
+
+    def _on_tab_changed(self, index: int) -> None:
+        """切 Tab 时仅在视图数据版本变化时重建；相同数据直接跳过。"""
+        if index == 1 and self._analysis is not None:
+            self.conflict_view.set_result(self._analysis.check_result)
+        elif index == 2 and self._log_result is not None:
+            self.log_view.set_result(self._log_result)
+
+    @staticmethod
+    def _workshop_source_label(source: str) -> str:
+        return {
+            "registry": "注册表 registry",
+            "libraryfolders.vdf": "libraryfolders.vdf",
+            "drive_fallback": "drive_fallback",
+            "default-steam-root": "默认 Steam 路径 default-steam-root",
+            "home-steam-root": "用户目录 Steam 路径 home-steam-root",
+            "not-found": "未找到 not-found",
+            "手动指定": "手动指定",
+        }.get(source, source)
+
+    def _remember_workshop_origin(
+        self,
+        workshop: str,
+        source: str,
+        detail: str,
+        *,
+        detected_path: str | None = None,
+    ) -> None:
+        """记录本次路径命中的来源与诊断；状态栏/tooltip 在扫描后继续可查。"""
+        self._workshop_source = str(source or "")
+        self._workshop_detail = str(detail or "")
+        if detected_path is not None:
+            self._detected_workshop_path = str(detected_path or "")
+        elif workshop and source:
+            self._detected_workshop_path = str(workshop)
+        else:
+            self._detected_workshop_path = ""
+
+    def _current_workshop_origin(self, workshop_path: str) -> tuple[str, str]:
+        """返回当前扫描路径对应的来源；路径被用户改动后标为“手动指定”。"""
+        current = str(workshop_path or "").strip()
+        if not current:
+            return "", ""
+        detected = self._detected_workshop_path
+        if (
+            detected
+            and self._workshop_source
+            and os.path.normcase(os.path.normpath(current))
+            == os.path.normcase(os.path.normpath(detected))
+        ):
+            return self._workshop_source, self._workshop_detail
+        return "手动指定", ""
 
     def _show_error(self, title: str, message: str) -> None:
         box = QMessageBox(self)
@@ -772,17 +843,33 @@ class MainWindow(QMainWindow):
         self.source_bar.set_paths(workshop, local, version)
         self.log_view.set_log_path(log_path)
         self._default_log_dir = detected.get("zomboid_dir") or detected.get("logs", "")
+        if "workshop" in self._initial:
+            self._remember_workshop_origin(
+                workshop, "手动指定", "", detected_path=workshop
+            )
+        else:
+            workshop_source_value = str(detected.get("workshop_source", "") or "")
+            self._remember_workshop_origin(
+                workshop,
+                workshop_source_value or ("not-found" if not workshop else ""),
+                str(detected.get("workshop_detail", "") or ""),
+                detected_path=workshop if workshop else "",
+            )
         self._set_detected_version_hint(detected_version, detected_source, detected_path)
         hint = (
             "已加载规则 · 工坊与本地路径可随时修改后扫描"
             if workshop
             else "已加载规则 · 未自动找到工坊 108600，可手动选择路径"
         )
+        if workshop and self._workshop_source:
+            hint += f"（工坊来源：{self._workshop_source_label(self._workshop_source)}）"
         self.source_bar.source_hint.setText(hint)
-        if workshop and detected.get("workshop_detail"):
-            self.source_bar.source_hint.setToolTip(
-                f"工坊来源：{detected.get('workshop_source', '')}\n{detected['workshop_detail']}"
-            )
+        source_tooltip = ""
+        if self._workshop_source:
+            source_tooltip = f"工坊来源：{self._workshop_source_label(self._workshop_source)}"
+        if self._workshop_detail:
+            source_tooltip += ("\n" if source_tooltip else "") + self._workshop_detail
+        self.source_bar.source_hint.setToolTip(source_tooltip)
         self._hide_progress_if_idle()
         if self._cli_version_pinned:
             status = (
@@ -800,6 +887,8 @@ class MainWindow(QMainWindow):
                 "环境已就绪：规则已加载，路径已自动探测；"
                 "未自动识别游戏版本，请手动确认目标版本。点击“扫描并检查”开始。"
             )
+        if workshop and self._workshop_source:
+            status += f" 工坊来源：{self._workshop_source_label(self._workshop_source)}。"
         self._set_status(status, "ok")
         if self._auto_scan_on_ready:
             self._auto_scan_on_ready = False
@@ -860,6 +949,8 @@ class MainWindow(QMainWindow):
         self._auto_state_pending = False
         self._auto_load_after_save = False
         self._pending_disabled_uids = []
+        self._cancel_order_debounce()
+        self._overlap_cache = {}
         workshop = self.source_bar.workshop_path()
         local = self.source_bar.local_path()
         function = scan_task(
@@ -869,6 +960,7 @@ class MainWindow(QMainWindow):
             self._rules_path,
             rules_override=self._rules,
             auto_detect_empty=not workshop and not local,
+            overlap_cache=self._overlap_cache,
         )
         self._scan_job = self.manager.submit("scan", function)
         self.source_bar.set_scan_running(True)
@@ -881,6 +973,7 @@ class MainWindow(QMainWindow):
         if job_id != self._scan_job:
             return
         self._scan_job = ""
+        self._cancel_order_debounce()
         self.source_bar.set_scan_running(False)
         if not isinstance(result, ScanAnalysis):
             self._hide_progress()
@@ -927,9 +1020,25 @@ class MainWindow(QMainWindow):
         status = f"扫描完成：发现 {count} 个 MOD，共 {sum(len(mod.files) for mod in scan_result.mods)} 个待检文件。"
         if scan_warnings:
             status += f" 有 {len(scan_warnings)} 条路径提示（悬停查看）。"
+        source_label = ""
+        source_detail = ""
+        if scan_result.workshop_path:
+            origin_source, origin_detail = self._current_workshop_origin(
+                scan_result.workshop_path
+            )
+            source_label = self._workshop_source_label(
+                origin_source or "手动指定"
+            )
+            source_detail = origin_detail
+            status += f" 工坊来源：{source_label}。"
         self._set_status(status, "ok" if count else "info")
-        if scan_warnings:
-            self.status_label.setToolTip("\n".join(scan_warnings))
+        tooltip_lines = list(scan_warnings)
+        if source_label:
+            tooltip_lines.append(f"工坊来源：{source_label}")
+            if source_detail:
+                tooltip_lines.append(source_detail)
+        if tooltip_lines:
+            self.status_label.setToolTip("\n".join(tooltip_lines))
         if count == 0:
             self.empty_title.setText("没有发现可分析的 MOD")
             self.empty_subtitle.setText(
@@ -967,6 +1076,7 @@ class MainWindow(QMainWindow):
         selected_uid: str | None = None,
         disabled_uids: list[str] | None = None,
     ) -> None:
+        self._cancel_order_debounce()
         if self._scan_result is None or self._rules is None:
             return
         if self._analysis_job:
@@ -990,6 +1100,7 @@ class MainWindow(QMainWindow):
             mode=mode,
             base_order_uids=list(base_order_uids),
             locked_uids=list(self._locked_uids),
+            overlap_cache=self._overlap_cache,
         )
         self._analysis_job = self.manager.submit("analysis", function)
         self.busy_bar.setValue(1)
@@ -1262,17 +1373,32 @@ class MainWindow(QMainWindow):
             )
         self._schedule_auto_state_save()
 
+    def _cancel_order_debounce(self) -> None:
+        timer = getattr(self, "_order_debounce_timer", None)
+        if timer is not None:
+            timer.stop()
+        self._pending_order_uids = None
+
     def _on_order_changed(self, uids: list[str]) -> None:
         if self._scan_result is None or self._rules is None:
             return
+        # 拖拽期间只更新模型的行序预览；短防抖后再提交 manual 重分析，
+        # 连续拖动只触发一次后台校验（松手/停止拖动后）。
         self._order_uids = list(uids)
+        self._pending_order_uids = list(uids)
+        self._order_debounce_timer.start(self._order_debounce_ms)
+
+    def _on_order_debounce_timeout(self) -> None:
+        uids = self._pending_order_uids
+        self._pending_order_uids = None
+        if self._closing or uids is None or self._scan_result is None or self._rules is None:
+            return
         self._start_analysis(
             mode="manual",
             base_order_uids=list(uids),
             selected_uid=self._selected_uid,
             status_text="正在验证拖拽后的顺序是否满足全部硬约束…",
         )
-        self._schedule_auto_state_save()
 
     def _on_smart_sort_requested(self) -> None:
         if self._scan_result is None or self._rules is None:
@@ -1430,6 +1556,7 @@ class MainWindow(QMainWindow):
             return
         self._rules = dialog.rules_result
         self._rules_modified = True
+        self._overlap_cache = {}
         self._apply_rules_to_ui()
         self._set_status("规则已更新到内存（尚未写盘）：重新分层并排序…", "info")
         if self._scan_result is not None:
@@ -1571,20 +1698,42 @@ class MainWindow(QMainWindow):
         workshop_source = str(detected.get("workshop_source", "") or "")
         workshop_detail = str(detected.get("workshop_detail", "") or "")
         if detected.get("workshop"):
+            self._remember_workshop_origin(
+                detected["workshop"],
+                workshop_source or "自动探测",
+                workshop_detail,
+                detected_path=detected["workshop"],
+            )
+            source_label = self._workshop_source_label(workshop_source or "自动探测")
             hint = "自动探测完成：已填入工坊 108600 与本地 MOD 目录"
             if workshop_source:
-                hint += f"（{workshop_source}）"
+                hint += f"（{source_label}）"
             self.source_bar.source_hint.setText(hint)
-            self.source_bar.source_hint.setToolTip(workshop_detail)
-            source_suffix = f" 工坊来源：{workshop_source}。" if workshop_source else ""
+            self.source_bar.source_hint.setToolTip(
+                (
+                    f"工坊来源：{source_label}\n{workshop_detail}"
+                    if workshop_source
+                    else workshop_detail
+                )
+            )
+            source_suffix = f" 工坊来源：{source_label}。" if workshop_source else ""
             self._set_status(
                 f"自动探测完成：已更新路径；{version_message}。{source_suffix}"
                 "点击“扫描并检查”开始只读分析。",
                 "ok" if detected_version or self._cli_version_pinned else "info",
             )
         else:
+            self._remember_workshop_origin(
+                "",
+                workshop_source or "not-found",
+                workshop_detail,
+                detected_path="",
+            )
             self.source_bar.source_hint.setText("自动探测完成：未找到工坊 108600，可手动选择或保留留空")
-            self.source_bar.source_hint.setToolTip(workshop_detail)
+            source_label = self._workshop_source_label(workshop_source or "not-found")
+            self.source_bar.source_hint.setToolTip(
+                f"工坊来源：{source_label}\n{workshop_detail}" if workshop_detail else ""
+            )
             self._set_status(
                 f"未自动找到 Steam 工坊 108600；本地默认路径已填入；{version_message}。",
                 "info",
@@ -2372,6 +2521,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         self._save_state_on_exit()
         self._closing = True
+        self._cancel_order_debounce()
         for job in (
             self._bootstrap_job,
             self._scan_job,

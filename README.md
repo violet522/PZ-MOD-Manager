@@ -10,13 +10,13 @@ GitHub 仓库：<https://github.com/violet522/PZ-MOD-Manager>
 
 ## 下载发布版（GitHub Releases）
 
-- [最新发布](https://github.com/violet522/PZ-MOD-Manager/releases/latest) · [v1.6.1 发布页](https://github.com/violet522/PZ-MOD-Manager/releases/tag/v1.6.1)
-- **推荐**：[PZModManager-windows-x64.zip](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.6.1/PZModManager-windows-x64.zip)（约 42.4 MB）。下载后**完整解压**，双击 `PZModManager\PZModManager.exe`；必须保留同级 `_internal` 文件夹。
-- [PZModManager.exe](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.6.1/PZModManager.exe)（约 1.9 MB）：仅用于更新已经解压的目录版主程序，**不能单独运行**；替换 EXE 后请保留原有 `_internal`。
-- [SHA256SUMS.txt](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.6.1/SHA256SUMS.txt)：发布资产校验值。PowerShell 可用 `Get-FileHash .\PZModManager-windows-x64.zip -Algorithm SHA256` 本地核对。
+- [最新发布](https://github.com/violet522/PZ-MOD-Manager/releases/latest) · [v1.7.0 发布页](https://github.com/violet522/PZ-MOD-Manager/releases/tag/v1.7.0)
+- **推荐**：[PZModManager-windows-x64.zip](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.7.0/PZModManager-windows-x64.zip)（约 42.4 MB）。下载后**完整解压**，双击 `PZModManager\PZModManager.exe`；必须保留同级 `_internal` 文件夹。
+- [PZModManager.exe](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.7.0/PZModManager.exe)（约 1.9 MB）：仅用于更新已经解压的目录版主程序，**不能单独运行**；替换 EXE 后请保留原有 `_internal`。
+- [SHA256SUMS.txt](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.7.0/SHA256SUMS.txt)：发布资产校验值。PowerShell 可用 `Get-FileHash .\PZModManager-windows-x64.zip -Algorithm SHA256` 本地核对。
 - 发布资产附在 GitHub Release 中，不提交到 Git 历史；`dist/`、`.venv/`、缓存与临时日志已写入 `.gitignore`，请勿从源码仓库直接寻找可执行文件。
 
-本版本发布说明见 [docs/RELEASE_NOTES_v1.6.1.md](docs/RELEASE_NOTES_v1.6.1.md)；历史版本见 [v1.6.0](docs/RELEASE_NOTES_v1.6.0.md)、[v1.5.0](docs/RELEASE_NOTES_v1.5.0.md)、[v1.4.0](docs/RELEASE_NOTES_v1.4.0.md)、[v1.3.0](docs/RELEASE_NOTES_v1.3.0.md)、[v1.2.0](docs/RELEASE_NOTES_v1.2.0.md)、[v1.1.0](docs/RELEASE_NOTES_v1.1.0.md) 与 [v1.0.0](docs/RELEASE_NOTES_v1.0.0.md)。
+本版本发布说明见 [docs/RELEASE_NOTES_v1.7.0.md](docs/RELEASE_NOTES_v1.7.0.md)；历史版本见 [v1.6.1](docs/RELEASE_NOTES_v1.6.1.md)、[v1.6.0](docs/RELEASE_NOTES_v1.6.0.md)、[v1.5.0](docs/RELEASE_NOTES_v1.5.0.md)、[v1.4.0](docs/RELEASE_NOTES_v1.4.0.md)、[v1.3.0](docs/RELEASE_NOTES_v1.3.0.md)、[v1.2.0](docs/RELEASE_NOTES_v1.2.0.md)、[v1.1.0](docs/RELEASE_NOTES_v1.1.0.md) 与 [v1.0.0](docs/RELEASE_NOTES_v1.0.0.md)。
 
 ## 源码运行（快速开始）
 
@@ -358,6 +358,16 @@ MyMod/
 - **测试注入**：`detect_steam_workshop()` / `autodetect_game_directories()` 支持 `registry_roots`、`registry_reader`、`default_steam_roots`、`drive_roots` 关键字参数，便于隔离测试；`home=None` 的生产调用会启用注册表、全局默认路径与实际盘符兜底，显式传入 `home` 默认不访问真实注册表/全局盘符。`parse_libraryfolders_vdf()` 可独立解析新旧 VDF。
 - **严格只读**：仅用 `open/read/is_dir/iterdir` 及只读 `GetLogicalDrives()` 探测注册表值、VDF、盘符与目录项；不创建/修改任何目录、文件、注册表项，不写 `libraryfolders.vdf`、Steam 或游戏目录。
 
+## UI 流畅度与探测可观测性（v1.7.0）
+
+- **拖拽防抖**：`MainWindow._on_order_changed` 不再每次行序变化立刻提交分析，而是更新模型行序预览并启动 150 ms 单次 `QTimer`；连续拖动只保留最新行序，停止拖动 150 ms 后提交一次 `reanalysis_task(mode="manual")`。切换智能排序/启用/载入快照、重新扫描等会取消待触发防抖；正常退出会保存当前行序（`closeEvent` 停止定时器）。分析完成后再触发自动状态保存，避免未校验的中间顺序落盘。
+- **按启用集缓存重叠索引**：`check_mods(..., overlap_cache=...)` 按 `enabled_uids` 列表顺序（键含当前扫描清单、规则对象与启用 UID 序列）缓存文件覆盖/地图重叠的原始分组索引（`file_groups` / `map_folders` / `lot_headers`）；调序只重算 `ranks`、胜者、严重级别与顺序文案，不再重新遍历所有 `mod.files` 元数据。`analysis_core`/`reanalysis_task`/`scan_task` 透传缓存；`MainWindow._overlap_cache` 在重新扫描或应用内存规则时重置，最多保留 32 个启用集条目。启用/禁用集合变化会使用新 key 重建，不会误用旧索引。
+- **状态栏 tone 去重**：`_set_status` 始终更新文字/提示，但仅当 `tone` 变化时才设置 `tone` 属性并调用 `unpolish`/`polish` 与重绘；同色状态切换不再触发 QSS 重算。
+- **ConflictView / LogView 数据版本**：两视图记录 `data_version`（及内部内容签名）。`set_result` 对相同数据直接返回，跳过清空卡片、分类下拉/tree 重建等昂贵操作；数据变化才递增版本并重建。`MainWindow._on_tab_changed` 在切到冲突/日志 Tab 时按当前数据调用 `set_result`，由版本签名决定是否重建，因此数据未变更的 Tab 往返不再产生重建开销。
+- **等行高与绘制优化**：`QTableView` 本身没有 `QTreeView` 的 `setUniformRowHeights`；`ModTableView` 提供同名兼容接口并在构造时开启，以固定 64px 的垂直 section 高度实现等价等行高（`uniformRowHeights()` 可查询，`rowHeight` 全表一致）。委托绘制将重复的 `QColor` 提升为模块常量，按字体 key 复用 `QFont`/`QFontMetrics`，勾选对勾使用预构建的单位 `QPainterPath` + 平移绘制，移除无效分支，降低每帧对象分配。
+- **探测来源可观测性**：`MainWindow` 记录 `_workshop_source` / `_workshop_detail` / `_detected_workshop_path`。启动初始化与“自动探测”在状态栏/来源提示中显示来源（`registry` → 注册表 registry、`libraryfolders.vdf`、`drive_fallback`、默认/用户目录 Steam 根或 `not-found`）；**扫描完成后的状态文本仍保留“工坊来源：…”，详细诊断（如注册表根/VDF 路径/盘符兜底候选）保留在状态栏与来源提示的悬停提示中**。若用户手动改了工坊路径，则标为“手动指定”。
+- 测试：新增 `UiPerformanceAndObservabilityTests` 4 项（tone 去重、视图版本/切 Tab 跳过、等行高与字体缓存、拖拽防抖+缓存复用）与 `test_workshop_source_persists_across_bootstrap_and_scan`、`test_overlap_index_cache_reused_across_reorder_and_recomputed_on_enabled_change`。
+
 ## 规则文件与默认值
 
 原始规则的关键内容（保持未改动）：
@@ -455,6 +465,8 @@ pz_mod_manager/
 ├── docs/SHA256SUMS-v1.6.0.txt    # v1.6.0 ZIP / EXE 的 SHA-256
 ├── docs/RELEASE_NOTES_v1.6.1.md  # v1.6.1 发布说明与校验值
 ├── docs/SHA256SUMS-v1.6.1.txt    # v1.6.1 ZIP / EXE 的 SHA-256
+├── docs/RELEASE_NOTES_v1.7.0.md  # v1.7.0 发布说明与校验值
+├── docs/SHA256SUMS-v1.7.0.txt    # v1.7.0 ZIP / EXE 的 SHA-256
 └── docs/regression_results.json  # 最近一次 4/4 Mock 回归结果
 ```
 
@@ -476,7 +488,14 @@ pz_mod_manager/
 .\.venv\Scripts\pyinstaller.exe --noconfirm --clean --distpath dist --workpath build\_pyinstaller build\pz_mod_manager.spec
 ```
 
-测试覆盖 **119 个用例**：v1.6.0 的 116 项之外，批次 1 核心功能闭环审计新增 3 项：`test_disabled_order_preserved_and_newly_disabled_appended_bottom`（模型级别：禁用区相对顺序保留、新禁用追加底部、重新启用移除并追加到启用区末尾、`apply_analysis(disabled_uids=...)` 按计划顺序恢复）、`test_manual_state_load_restores_disabled_order_and_rows`（GUI 手动载入快照恢复快照中的禁用顺序，而非扫描名称顺序）、`test_logs_coop_console_and_secondary_library_appmanifest_are_read_only`（`Zomboid/Logs/coop-console.txt` 与 VDF 副盘库 `appmanifest_108600.acf` 显式 version 字段、只读不改文件）。同时强化自动持久化 GUI 测试：新 MOD 名称 `AAA New Arrival` 排在旧禁用项之前，仍被追加到禁用区底部；快照恢复两个旧禁用 MOD 顺序、移除与重开后的顺序均有断言。
+测试覆盖 **125 个用例**：v1.6.1 的 119 项之外，批次 2 UI 流畅度与可观测性新增 6 项：`test_tone_dedupe_skips_restyle_but_updates_text`（同 tone 不重复 polish、不同 tone 才重刷）、`test_view_data_versions_skip_unchanged_and_refresh_on_change`（ConflictView/LogView 相同数据跳过、切 Tab 不重建、数据变化/清空递增版本）、`test_uniform_row_heights_and_delegate_paint_caches`（等行高与字体缓存复用）、`test_order_change_debounces_and_reuses_overlap_cache`（两次快速拖动仅一次 manual 分析、150ms 防抖、同启用集复用重叠索引）、`test_workshop_source_persists_across_bootstrap_and_scan`（启动/扫描后状态与 tooltip 保留来源）、`test_overlap_index_cache_reused_across_reorder_and_recomputed_on_enabled_change`（core 级：同启用列表跨顺序复用、结果与无缓存一致、启用集变化重建）。批次 1 的禁用区顺序、手动快照、版本只读等测试继续通过。
+
+## v1.7.0 UI 流畅度与探测可观测性摘要（2026-12-24）
+
+1. **拖拽防抖**：`_on_order_changed` 更新行序预览并启动 150 ms 单次 `QTimer`；连续拖动只保留最新行序，停止后仅提交一次 `reanalysis_task(mode="manual")`；其他分析入口/新扫描/关闭会取消待触发定时器。
+2. **重叠索引缓存**：`core/checker.py` 拆分 `_build_overlap_indexes()`（文件/地图元数据分组）；`check_mods(..., overlap_cache=...)` 按启用 UID 序列缓存，调序只重算 ranks/胜者/文案；`MainWindow._overlap_cache` 在扫描/规则变更时重置，启用集变化重建；`analysis_core`/`reanalysis_task`/`scan_task` 透传。
+3. **重绘/Tab 优化**：`_set_status` 仅 tone 变化时 unpolish/polish；`ConflictView`/`LogView` 记录数据版本与签名，相同数据跳过重建，主窗口切 Tab 时按数据版本判断；`ModTableView` 通过兼容 `setUniformRowHeights(True)` + 固定 64px section 保证等行高；委托复用 QColor 常量、缓存 QFont/QFontMetrics、预构建对勾路径并移除无效分支。
+4. **来源保留**：`MainWindow` 记录 `_workshop_source` / `_workshop_detail` / `_detected_workshop_path`；启动初始化、自动探测与**扫描完成后的状态栏**均显示“工坊来源：…”，tooltip 保留完整诊断；手动改路径标为“手动指定”。
 
 ## v1.6.1 核心功能闭环审计（2026-12-24）
 
@@ -529,6 +548,7 @@ pz_mod_manager/
 - **发布包清理**：已删除构建/启动验证残留的 `debug.log`、`last_state.json`；最终 v1.5.0 目录版 160 个文件、约 108.3 MB（exe 本体 1,961,042 B，其余为 `_internal` 中的 Qt/Python 运行库与内置 `rules.json`）；最终 ZIP 160 个文件条目、44,382,352 B（约 42.3 MB），CRC 校验通过。ZIP 与发布目录中均无 `last_state.json`、`debug.log`、`__pycache__`、`.pytest_cache`、测试、示例数据、截图、文档、spec 或 `.venv`。
 - **v1.6.0 构建与验收**：PyInstaller onedir 重建成功；因新增只读 `GetLogicalDrives()` 盘符枚举，`_internal` 新增 `_ctypes.pyd` 与 `libffi-8.dll`，目录版/ZIP 共 **162 个文件**（约 108.4 MB / 42.4 MB；exe 本体 1,976,074 B）。ZIP 162 个条目、44,480,216 B，CRC 校验通过；无 `last_state.json`、`debug.log`、`__pycache__`、测试/示例/截图/文档/spec/`.venv`。**本轮 CUA 桌面服务在启动打包版时多次超时（桌面存在既有系统“打开文件 - 安全警告”对话框），未完成 v1.6.0 原生 GUI 交互冒烟**；因此没有宣称原生运行通过。探测/去重/择优/异常跳过逻辑由 116 项自动化测试（15 项 Steam 探测测试）覆盖，EXE 构建与哈希已校验，可在后续桌面会话复验。
 - **v1.6.1 构建与验收**：PyInstaller onedir 重建成功；目录版/ZIP 共 **162 个文件**，EXE 1,976,916 B；ZIP 162 个条目、44,481,075 B（约 42.4 MB），CRC 校验通过；无 `last_state.json`、`debug.log`、`__pycache__`、测试/示例/截图/文档/spec/`.venv`；内置 `rules.json` 与源码一致。**CUA 桌面服务仍超时（既有系统“打开文件 - 安全警告”对话框未触碰），未完成 v1.6.1 原生 GUI 交互冒烟**；行为由 119 项自动化测试覆盖，不宣称原生运行实测通过。
+- **v1.7.0 构建与验收**：PyInstaller onedir 重建成功；目录版/ZIP 共 **162 个文件**，EXE 1,984,397 B；ZIP 162 个条目、44,488,377 B（约 42.4 MB），CRC 校验通过；无 `last_state.json`、`debug.log`、`__pycache__`、测试/示例/截图/文档/spec/`.venv`；内置 `rules.json` 与源码一致。**CUA 桌面服务仍不可用，未完成 v1.7.0 原生 GUI 交互冒烟**（未绕过系统安全提示）；拖拽防抖、缓存、数据版本与来源保留由 125 项自动化测试（含 Qt offscreen 真实按钮/事件流程）覆盖，不宣称原生运行实测通过。
 - `debug.log` 是当前系统输入法（搜狗 IME）在窗口获得焦点时写入启动目录的第三方诊断日志，不是本程序生成，也不参与运行；若你本机再次启动后它出现在 `dist\PZModManager\`，重新压缩前删除即可，不要把它当作发布文件。
 - `build/pz_mod_manager.spec` 只定义 onedir 构建；不再分发会触发临时目录解压问题的 onefile exe。修改代码后按上面的 PyInstaller 命令重建，再整体分发 `dist/PZModManager/` 文件夹或重新压缩。
 
@@ -554,7 +574,7 @@ pz_mod_manager/
 | 高风险文件覆盖 + `translate/` 不误报 | PASS | `issues` 的 `media/lua/server/items/distributions.lua` 报 ERROR（ConflictCoreA / NeedsMissing / ConflictCoreB）；`valid` 的 3 个模组共享原始翻译路径，但待检清单 0、翻译类 FILE_OVERWRITE 0 |
 | 锁定后智能排序 | PASS | 手动把 ChineseAlt 移到 MapExpansion 前；锁定 ChineseAlt 后智能排序保持其在第 4 位（`locked_ids=['ChineseAlt']`）；解锁后恢复 MapExpansion → ChineseAlt |
 
-v1.0.0 验收记录：`pytest -q` → **63 passed**；`tests/run_regression_checks.py` → **4/4 PASS**。当前 v1.6.1 全量测试结果见上方“测试与构建”和发布说明（119 passed）。
+v1.0.0 验收记录：`pytest -q` → **63 passed**；`tests/run_regression_checks.py` → **4/4 PASS**。当前 v1.7.0 全量测试结果见上方“测试与构建”和发布说明（125 passed）。
 
 ## 已知边界
 
@@ -567,7 +587,7 @@ v1.0.0 验收记录：`pytest -q` → **63 passed**；`tests/run_regression_chec
 
 ---
 
-PZ Mod Manager 1.6.1 · PySide6 · 全程本地离线
+PZ Mod Manager 1.7.0 · PySide6 · 全程本地离线
 
 
 

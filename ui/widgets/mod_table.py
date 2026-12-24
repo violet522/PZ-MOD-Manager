@@ -71,6 +71,64 @@ _SEPARATOR = QColor("#EEF1F4")
 _SELECTED = QColor("#E8F2F2")
 _HOVER = QColor("#F6F9FA")
 _DISABLED_BG = QColor("#FAFBFC")
+_WHITE = QColor("#FFFFFF")
+_LOCKED_BG = QColor("#FFFCF5")
+_TEXT_DISABLED = QColor("#5F6E7E")
+_SUB_ERROR = QColor("#A35C60")
+_GRIP = QColor("#B6C2CD")
+_ORDER_TEXT = QColor("#3D5265")
+_LAYER_TEXT = QColor("#334655")
+_LAYER_DISABLED = QColor("#9BA8B5")
+_LAYER_FALLBACK = QColor("#6D7C8B")
+_DOT_WORKSHOP = QColor("#2E86AB")
+_DOT_LOCAL = QColor("#C58A3A")
+_DOT_ERROR = QColor("#C06969")
+_CHECK_DISABLED_BORDER = QColor("#D7DFE6")
+_CHECK_DISABLED_BG = QColor("#EDF1F4")
+_CHECK_DISABLED_FG = QColor("#9BA8B5")
+_CHECK_OFF_BORDER = QColor("#B8C3CD")
+_CHECK_ON_PEN = QColor("#FFFFFF")
+_LOCK_PILL_BG = QColor("#FFF1D3")
+_LOCK_PILL_BORDER = QColor("#EACB91")
+_LOCK_PILL_TEXT = QColor("#85550A")
+_LOCK_IDLE_BORDER = QColor("#D9E0E7")
+_LOCK_IDLE_TEXT = QColor("#718091")
+
+_ROW_HEIGHT = 64
+
+# 勾选对勾使用单位路径 + 平移绘制，避免每格创建 QPainterPath/QPolygonF。
+_CHECK_PATH = QPainterPath()
+_CHECK_PATH.moveTo(4.5, 9.2)
+_CHECK_PATH.lineTo(7.8, 12.0)
+_CHECK_PATH.lineTo(13.8, 6.2)
+
+_FONT_CACHE: dict[tuple[str, float, QFont.Weight], QFont] = {}
+_METRICS_CACHE: dict[str, QFontMetrics] = {}
+
+
+def _cached_base_font(option: QStyleOptionViewItem, size: float, weight: QFont.Weight) -> QFont:
+    key = (option.font.key(), float(size), weight)
+    font = _FONT_CACHE.get(key)
+    if font is None:
+        font = QFont(option.font)
+        font.setFamily("Microsoft YaHei UI")
+        font.setPointSizeF(size)
+        font.setWeight(weight)
+        if len(_FONT_CACHE) >= 128:
+            _FONT_CACHE.clear()
+        _FONT_CACHE[key] = font
+    return font
+
+
+def _cached_metrics(font: QFont) -> QFontMetrics:
+    key = font.key()
+    metrics = _METRICS_CACHE.get(key)
+    if metrics is None:
+        metrics = QFontMetrics(font)
+        if len(_METRICS_CACHE) >= 128:
+            _METRICS_CACHE.clear()
+        _METRICS_CACHE[key] = metrics
+    return metrics
 
 _LAYER_COLORS = {
     "framework": QColor("#26856B"),
@@ -578,7 +636,7 @@ class ModTableDelegate(QStyledItemDelegate):
     """自绘圆角勾选、排序手柄、双行模组信息、层徽标与锁定胶囊。"""
 
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:  # noqa: N802
-        return QSize(100, 64)
+        return QSize(100, _ROW_HEIGHT)
 
     def editorEvent(  # noqa: N802
         self,
@@ -620,9 +678,9 @@ class ModTableDelegate(QStyledItemDelegate):
         elif not enabled:
             background = _DISABLED_BG
         elif locked:
-            background = QColor("#FFFCF5")
+            background = _LOCKED_BG
         else:
-            background = QColor("#FFFFFF")
+            background = _WHITE
         painter.fillRect(rect, background)
         if selected:
             painter.fillRect(QRect(rect.left(), rect.top(), 3, rect.height()), _ACCENT)
@@ -646,11 +704,7 @@ class ModTableDelegate(QStyledItemDelegate):
 
     @staticmethod
     def _base_font(option: QStyleOptionViewItem, size: float, weight: QFont.Weight) -> QFont:
-        font = QFont(option.font)
-        font.setFamily("Microsoft YaHei UI")
-        font.setPointSizeF(size)
-        font.setWeight(weight)
-        return font
+        return _cached_base_font(option, size, weight)
 
     @staticmethod
     def _paint_check(
@@ -659,10 +713,10 @@ class ModTableDelegate(QStyledItemDelegate):
         size = 18.0
         box = QRectF(rect.center().x() - size / 2, rect.center().y() - size / 2, size, size)
         if not selectable:
-            painter.setPen(QPen(QColor("#D7DFE6"), 1.2))
-            painter.setBrush(QColor("#EDF1F4"))
+            painter.setPen(QPen(_CHECK_DISABLED_BORDER, 1.2))
+            painter.setBrush(_CHECK_DISABLED_BG)
             painter.drawRoundedRect(box, 5, 5)
-            painter.setPen(QPen(QColor("#9BA8B5"), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.setPen(QPen(_CHECK_DISABLED_FG, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             painter.drawLine(
                 int(box.left() + 7), int(box.center().y()), int(box.right() - 7), int(box.center().y())
             )
@@ -671,19 +725,18 @@ class ModTableDelegate(QStyledItemDelegate):
             painter.setPen(QPen(_ACCENT.darker(112), 1.0))
             painter.setBrush(_ACCENT)
         else:
-            painter.setPen(QPen(QColor("#B8C3CD"), 1.4))
-            painter.setBrush(QColor("#FFFFFF"))
+            painter.setPen(QPen(_CHECK_OFF_BORDER, 1.4))
+            painter.setBrush(_WHITE)
         painter.drawRoundedRect(box, 5, 5)
         if enabled:
-            path = QPainterPath()
-            path.moveTo(box.left() + 4.5, box.center().y() + 0.2)
-            path.lineTo(box.left() + 7.8, box.top() + 12.0)
-            path.lineTo(box.right() - 4.2, box.top() + 6.2)
+            painter.save()
+            painter.translate(box.left(), box.top())
             painter.setPen(
-                QPen(QColor("#FFFFFF"), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+                QPen(_CHECK_ON_PEN, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
             )
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawPath(path)
+            painter.drawPath(_CHECK_PATH)
+            painter.restore()
 
     @staticmethod
     def _paint_order(
@@ -700,12 +753,12 @@ class ModTableDelegate(QStyledItemDelegate):
             return
         grip_x = rect.left() + 13
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#B6C2CD"))
+        painter.setBrush(_GRIP)
         for row in range(3):
             for col in range(2):
                 painter.drawEllipse(QRectF(grip_x + col * 5.0, rect.center().y() - 7.0 + row * 6.0, 2.4, 2.4))
         position = int(index.data(ORDER_INDEX_ROLE) or index.row() + 1)
-        painter.setPen(QColor("#3D5265"))
+        painter.setPen(_ORDER_TEXT)
         painter.setFont(ModTableDelegate._base_font(option, 10.0, QFont.Weight.DemiBold))
         text_rect = QRect(rect.left() + 26, rect.top(), rect.width() - 30, rect.height())
         painter.drawText(text_rect, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), f"{position:02d}")
@@ -721,11 +774,11 @@ class ModTableDelegate(QStyledItemDelegate):
     ) -> None:
         left = rect.left() + 12
         width = max(40, rect.width() - 24)
-        name_color = _TEXT if enabled else QColor("#5F6E7E")
+        name_color = _TEXT if enabled else _TEXT_DISABLED
         name_font = ModTableDelegate._base_font(option, 10.0, QFont.Weight.DemiBold)
         painter.setFont(name_font)
         painter.setPen(name_color)
-        name = QFontMetrics(name_font).elidedText(
+        name = _cached_metrics(name_font).elidedText(
             mod.display_name, Qt.TextElideMode.ElideRight, width
         )
         painter.drawText(
@@ -740,14 +793,14 @@ class ModTableDelegate(QStyledItemDelegate):
             sub_parts.append("v" + mod.version)
         if not mod.available:
             sub_parts.append("不适用于目标版本")
-        sub_color = QColor("#A35C60") if not mod.available else _MUTED
+        sub_color = _SUB_ERROR if not mod.available else _MUTED
         painter.setPen(sub_color)
-        sub_text = QFontMetrics(small_font).elidedText(
+        sub_text = _cached_metrics(small_font).elidedText(
             "  ·  ".join(sub_parts), Qt.TextElideMode.ElideRight, width - 12
         )
-        dot_color = QColor("#2E86AB") if mod.source == "workshop" else QColor("#C58A3A")
+        dot_color = _DOT_WORKSHOP if mod.source == "workshop" else _DOT_LOCAL
         if not mod.available:
-            dot_color = QColor("#C06969")
+            dot_color = _DOT_ERROR
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(dot_color)
         painter.drawEllipse(QRectF(left, rect.top() + 42.0, 5.0, 5.0))
@@ -757,9 +810,6 @@ class ModTableDelegate(QStyledItemDelegate):
             int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
             sub_text,
         )
-        if mod.uid and enabled and selectable:
-            pass
-
     @staticmethod
     def _paint_layer(
         painter: QPainter,
@@ -771,9 +821,9 @@ class ModTableDelegate(QStyledItemDelegate):
         layer_id = str(index.data(LAYER_ID_ROLE) or "")
         layer_name = str(index.data(LAYER_NAME_ROLE) or "未分层")
         priority = index.data(PRIORITY_ROLE)
-        color = _LAYER_COLORS.get(layer_id, QColor("#6D7C8B"))
+        color = _LAYER_COLORS.get(layer_id, _LAYER_FALLBACK)
         if not enabled:
-            color = QColor("#9BA8B5")
+            color = _LAYER_DISABLED
         left = rect.left() + 10
         width = max(30, rect.width() - 18)
         painter.setPen(Qt.PenStyle.NoPen)
@@ -781,8 +831,8 @@ class ModTableDelegate(QStyledItemDelegate):
         painter.drawEllipse(QRectF(left, rect.top() + 24.0, 6.0, 6.0))
         font = ModTableDelegate._base_font(option, 9.2, QFont.Weight.DemiBold)
         painter.setFont(font)
-        painter.setPen(QColor("#334655") if enabled else _MUTED)
-        text = QFontMetrics(font).elidedText(layer_name, Qt.TextElideMode.ElideRight, width - 12)
+        painter.setPen(_LAYER_TEXT if enabled else _MUTED)
+        text = _cached_metrics(font).elidedText(layer_name, Qt.TextElideMode.ElideRight, width - 12)
         painter.drawText(
             QRect(left + 12, rect.top() + 10, width - 12, 25),
             int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
@@ -836,13 +886,13 @@ class ModTableDelegate(QStyledItemDelegate):
         pill_w, pill_h = 52.0, 24.0
         pill = QRectF(rect.center().x() - pill_w / 2, rect.center().y() - pill_h / 2, pill_w, pill_h)
         if locked:
-            painter.setBrush(QColor("#FFF1D3"))
-            painter.setPen(QPen(QColor("#EACB91"), 1.0))
-            text_color = QColor("#85550A")
+            painter.setBrush(_LOCK_PILL_BG)
+            painter.setPen(QPen(_LOCK_PILL_BORDER, 1.0))
+            text_color = _LOCK_PILL_TEXT
         else:
-            painter.setBrush(QColor("#FFFFFF"))
-            painter.setPen(QPen(QColor("#D9E0E7"), 1.0))
-            text_color = QColor("#718091")
+            painter.setBrush(_WHITE)
+            painter.setPen(QPen(_LOCK_IDLE_BORDER, 1.0))
+            text_color = _LOCK_IDLE_TEXT
         painter.drawRoundedRect(pill, 12, 12)
         painter.setPen(text_color)
         painter.setFont(ModTableDelegate._base_font(option, 8.4, QFont.Weight.DemiBold))
@@ -874,8 +924,9 @@ class ModTableView(QTableView):
         self.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.verticalHeader().setVisible(False)
-        self.verticalHeader().setDefaultSectionSize(64)
+        self.verticalHeader().setDefaultSectionSize(_ROW_HEIGHT)
         self.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        self.setUniformRowHeights(True)
         header = self.horizontalHeader()
         header.setHighlightSections(False)
         header.setSectionsClickable(False)
@@ -890,6 +941,21 @@ class ModTableView(QTableView):
         self.setColumnWidth(COL_LOCK, 82)
         self.setMinimumWidth(640)
         self._last_hover_row = -1
+
+    def setUniformRowHeights(self, uniform: bool) -> None:  # noqa: N802
+        """开启/关闭等行高显示。
+
+        Qt 的 ``QTableView`` 没有 ``QTreeView`` 的 ``setUniformRowHeights``；
+        本类用固定高度的垂直 section 实现等价效果（自绘行高恒为 64px）。
+        """
+        self._uniform_row_heights = bool(uniform)
+        header = self.verticalHeader()
+        if header is not None:
+            header.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+            header.setDefaultSectionSize(_ROW_HEIGHT)
+
+    def uniformRowHeights(self) -> bool:  # noqa: N802
+        return bool(getattr(self, "_uniform_row_heights", False))
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         model = self.model()
