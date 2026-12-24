@@ -16,7 +16,9 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from core.scanner import (
+    _workshop_dir_info as real_workshop_dir_info,
     _windows_registry_steam_roots,
+    _windows_drive_roots,
     autodetect_game_directories,
     detect_steam_workshop,
     parse_libraryfolders_vdf,
@@ -46,6 +48,18 @@ def _write_vdf(steam_root: Path, content: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
     return path
+
+
+def _make_workshop_with_items(base_root: Path, item_count: int) -> Path:
+    """创建含指定数量非空子目录（工坊物品目录）的 108600 目录。"""
+    workshop = _make_workshop(base_root, nonempty=False)
+    for index in range(item_count):
+        item = workshop / f"900001{index:04d}" / "mods"
+        item.mkdir(parents=True, exist_ok=True)
+        (item / "mod.info").write_text(
+            f"id=DetectedSteamMod{index}\nname=Detected {index}\n", encoding="utf-8"
+        )
+    return workshop
 
 
 class SteamDetectionTests(unittest.TestCase):
@@ -194,7 +208,7 @@ class SteamDetectionTests(unittest.TestCase):
                         drive_roots=[c_drive, d_drive],
                     )
                     self.assertEqual(info["workshop"], str(d_workshop))
-                    self.assertEqual(info["source"], "drive-fallback")
+                    self.assertEqual(info["source"], "drive_fallback")
                     self.assertIn("盘符兜底", info["source_detail"])
                     self.assertEqual(Path(info["steam_root"]), d_drive)
                     empty_report = next(
@@ -334,7 +348,7 @@ class SteamDetectionTests(unittest.TestCase):
                 drive_roots=[c_drive, d_drive],
             )
             self.assertEqual(detected["workshop"], str(d_workshop))
-            self.assertEqual(detected["workshop_source"], "drive-fallback")
+            self.assertEqual(detected["workshop_source"], "drive_fallback")
             self.assertIn("盘符兜底", detected["workshop_detail"])
             self.assertEqual(Path(detected["steam_root"]), d_drive)
             self.assertEqual(Path(detected["local"]), home / "Zomboid" / "mods")
@@ -369,6 +383,229 @@ class SteamDetectionTests(unittest.TestCase):
         with patch.dict(sys.modules, {"winreg": fake_winreg}):
             roots = _windows_registry_steam_roots()
         self.assertEqual(roots, [Path("C:/FakeSteam")])
+
+    def test_multiple_nonempty_library_candidates_prefers_most_subdirectories(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pzmm_steam_best_") as temp:
+            case = Path(temp)
+            home = case / "home"
+            home.mkdir()
+            c_steam = case / "C" / "Steam"
+            d_library = case / "D" / "SteamLibrary"
+            # C 盘（注册表根）有 1 个工坊项；D 盘（VDF 库，apps 未记录 108600）有 3 个。
+            c_workshop = _make_workshop_with_items(c_steam, 1)
+            d_workshop = _make_workshop_with_items(d_library, 3)
+            escaped_d = str(d_library).replace("\\", "\\\\")
+            _write_vdf(
+                c_steam,
+                '"libraryfolders"\n{\n'
+                f'\t"0" {{ "path" "{escaped_d}" "label" "" }}\n'
+                "}\n",
+            )
+            info = detect_steam_workshop(
+                home=home,
+                registry_roots=[c_steam],
+                default_steam_roots=[],
+                drive_roots=[],
+            )
+            self.assertEqual(info["workshop"], str(d_workshop))
+            self.assertEqual(info["source"], "libraryfolders.vdf")
+            self.assertEqual(info["subdir_count"], 3)
+            self.assertEqual(len(info["matches"]), 2)
+            self.assertEqual(info["matches"][0]["path"], str(d_workshop))
+            self.assertTrue(info["matches"][0]["selected"])
+            self.assertEqual(info["matches"][0]["subdir_count"], 3)
+            self.assertFalse(info["matches"][0]["apps_has_108600"])
+            self.assertEqual(info["matches"][1]["path"], str(c_workshop))
+            self.assertFalse(info["matches"][1]["selected"])
+            self.assertEqual(info["matches"][1]["subdir_count"], 1)
+            self.assertTrue(
+                {str(c_workshop), str(d_workshop)}.issubset(
+                    {item["path"] for item in info["candidates"]}
+                )
+            )
+
+    def test_drive_fallback_prefers_candidate_with_most_subdirectories(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pzmm_steam_best_drive_") as temp:
+            case = Path(temp)
+            home = case / "home"
+            home.mkdir()
+            c_drive = case / "drive_C"
+            d_drive = case / "drive_D"
+            e_drive = case / "drive_E"
+            c_workshop = _make_workshop_with_items(
+                c_drive / "SteamLibrary", 1
+            )
+            d_workshop = _make_workshop_with_items(
+                d_drive / "SteamLibrary", 2
+            )
+            e_workshop = _make_workshop_with_items(
+                e_drive / "SteamLibrary", 4
+            )
+            info = detect_steam_workshop(
+                home=home,
+                registry_roots=[],
+                default_steam_roots=[],
+                drive_roots=[c_drive, d_drive, e_drive],
+            )
+            self.assertEqual(info["workshop"], str(e_workshop))
+            self.assertEqual(info["source"], "drive_fallback")
+            self.assertEqual(info["subdir_count"], 4)
+            self.assertEqual(len(info["matches"]), 3)
+            self.assertEqual(
+                [entry["path"] for entry in info["matches"]],
+                [str(e_workshop), str(d_workshop), str(c_workshop)],
+            )
+            self.assertEqual(
+                [entry["selected"] for entry in info["matches"]],
+                [True, False, False],
+            )
+            self.assertIn("盘符兜底", info["source_detail"])
+
+    def test_drive_fallback_checks_all_required_templates_and_optional_root(self) -> None:
+        templates = (
+            ("SteamLibrary",),
+            ("Steam",),
+            ("Games", "Steam"),
+            ("Games", "SteamLibrary"),
+            ("Program Files (x86)", "Steam"),
+            ("Program Files", "Steam"),
+            (),  # optional <drive>\steamapps\workshop\content\108600
+        )
+        for parts in templates:
+            with self.subTest(parts=parts or ("<drive root>",)):
+                with tempfile.TemporaryDirectory(prefix="pzmm_steam_tpl_") as temp:
+                    case = Path(temp)
+                    home = case / "home"
+                    home.mkdir()
+                    drive = case / "drive_X"
+                    base = drive.joinpath(*parts)
+                    workshop = _make_workshop_with_items(base, 1)
+                    # 同一盘符以不同斜杠/重复形式注入，只检查一次候选。
+                    info = detect_steam_workshop(
+                        home=home,
+                        registry_roots=[],
+                        default_steam_roots=[],
+                        drive_roots=[
+                            drive,
+                            str(drive).replace("\\", "/"),
+                            drive,
+                        ],
+                    )
+                    self.assertEqual(info["workshop"], str(workshop))
+                    self.assertEqual(info["source"], "drive_fallback")
+                    self.assertEqual(
+                        sum(
+                            1
+                            for item in info["candidates"]
+                            if Path(item["path"]) == workshop
+                        ),
+                        1,
+                    )
+                    self.assertEqual(info["workshop"], info["matches"][0]["path"])
+                    self.assertTrue(info["matches"][0]["selected"])
+
+    def test_candidate_dedup_between_library_and_drive_fallback(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pzmm_steam_dedup_") as temp:
+            case = Path(temp)
+            home = case / "home"
+            home.mkdir()
+            c_drive = case / "drive_C"
+            d_drive = case / "drive_D"
+            c_library = c_drive / "SteamLibrary"
+            empty_c = _make_workshop(c_library, nonempty=False)
+            d_workshop = _make_workshop_with_items(d_drive / "SteamLibrary", 1)
+            info = detect_steam_workshop(
+                home=home,
+                registry_roots=[c_library],
+                default_steam_roots=[],
+                drive_roots=[c_drive, d_drive],
+            )
+            self.assertEqual(info["workshop"], str(d_workshop))
+            self.assertEqual(info["source"], "drive_fallback")
+            # 同一个空 C 候选既来自注册表库也来自盘符模板，仅检查/记录一次。
+            self.assertEqual(
+                sum(
+                    1
+                    for item in info["candidates"]
+                    if Path(item["path"]) == empty_c
+                ),
+                1,
+            )
+
+    def test_permission_and_oserror_on_drive_candidates_are_skipped(self) -> None:
+        for error in (PermissionError("access denied"), OSError(21, "drive not ready")):
+            with self.subTest(error=type(error).__name__):
+                with tempfile.TemporaryDirectory(prefix="pzmm_steam_denied_") as temp:
+                    case = Path(temp)
+                    home = case / "home"
+                    home.mkdir()
+                    bad_drive = case / "drive_BAD"
+                    good_drive = case / "drive_GOOD"
+                    good_steam = good_drive / "Steam"
+                    good_steam.mkdir(parents=True)
+                    good_workshop = _make_workshop_with_items(good_steam, 2)
+                    bad_prefix = str(bad_drive).casefold()
+
+                    def flaky_probe(path: Path):
+                        if str(path).casefold().startswith(bad_prefix):
+                            raise error
+                        return real_workshop_dir_info(path)
+
+                    with patch(
+                        "core.scanner._workshop_dir_info", side_effect=flaky_probe
+                    ):
+                        info = detect_steam_workshop(
+                            home=home,
+                            registry_roots=[bad_drive / "Steam"],
+                            default_steam_roots=[],
+                            drive_roots=[bad_drive, good_drive],
+                        )
+                    self.assertEqual(info["workshop"], str(good_workshop))
+                    self.assertEqual(info["source"], "drive_fallback")
+                    bad_reports = [
+                        item
+                        for item in info["candidates"]
+                        if str(item["path"]).casefold().startswith(bad_prefix)
+                    ]
+                    self.assertGreater(len(bad_reports), 0)
+                    self.assertTrue(
+                        all(
+                            not item["nonempty"]
+                            and type(error).__name__ in item["error"]
+                            for item in bad_reports
+                        )
+                    )
+
+    @unittest.skipUnless(os.name == "nt", "Windows drive enumeration")
+    def test_windows_drive_enumeration_skips_missing_and_permission_denied_drives(self) -> None:
+        mask = (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5)  # C:, D:, E:, F:
+        real_exists = Path.exists
+
+        def fake_exists(self: Path) -> bool:
+            text = str(self).upper()
+            if text == "C:\\":
+                return False
+            if text == "D:\\":
+                return True
+            if text == "E:\\":
+                raise PermissionError("simulated inaccessible drive")
+            if text == "F:\\":
+                return True
+            return real_exists(self)
+
+        with patch(
+            "ctypes.windll.kernel32.GetLogicalDrives", return_value=mask
+        ), patch.object(Path, "exists", fake_exists):
+            roots = _windows_drive_roots()
+        self.assertEqual(roots, [Path("D:/"), Path("F:/")])
+
+        # GetLogicalDrives 不可用时回退到 C–Z 逐盘存在性检查（异常盘安全跳过）。
+        with patch(
+            "ctypes.windll.kernel32.GetLogicalDrives",
+            side_effect=OSError("kernel32 unavailable"),
+        ), patch.object(Path, "exists", fake_exists):
+            roots = _windows_drive_roots()
+        self.assertEqual(roots, [Path("D:/"), Path("F:/")])
 
 
 if __name__ == "__main__":

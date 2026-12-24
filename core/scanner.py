@@ -746,7 +746,9 @@ _DRIVE_FALLBACK_TEMPLATES = (
     Path("SteamLibrary"),
     Path("Steam"),
     Path("Games") / "Steam",
+    Path("Games") / "SteamLibrary",
     Path("Program Files (x86)") / "Steam",
+    Path("Program Files") / "Steam",
 )
 
 
@@ -1136,37 +1138,77 @@ def _steam_workshop_candidates(home: Path) -> list[Path]:
 
 
 def _windows_drive_roots() -> list[Path]:
-    """轻量枚举 C:–Z: 可用盘符根；不做任何递归扫描。"""
+    """轻量枚举 C:–Z: 已挂载且可访问的盘符根；不做任何递归扫描。
+
+    优先用 ``GetLogicalDrives()`` 获取已挂载盘符（跳过未挂载/未分配盘符）；
+    失败时回退为逐盘符 ``Path.exists()``。任一盘符的权限/IO 异常静默跳过。
+    """
     if os.name != "nt":
         return []
+    letters: list[str] = []
+    try:
+        import ctypes
+
+        mask = ctypes.windll.kernel32.GetLogicalDrives()
+        if isinstance(mask, int) and mask > 0:
+            letters = [chr(65 + index) for index in range(2, 26) if mask & (1 << index)]
+    except Exception:
+        letters = []
+    if not letters:
+        letters = list("CDEFGHIJKLMNOPQRSTUVWXYZ")
     roots: list[Path] = []
-    for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+    for letter in letters:
         candidate = Path(f"{letter}:/")
         try:
-            if candidate.is_dir():
+            if candidate.exists():
                 roots.append(candidate)
         except OSError:
             continue
     return roots
 
 
-def _workshop_dir_state(path: Path) -> tuple[bool, bool]:
-    """返回 (目录存在, 含有效内容)。仅一层子项；空目录/仅空子目录不算有效。"""
+def _workshop_dir_info(path: Path) -> dict[str, Any]:
+    """只读统计一个候选 108600 目录（单层 iterdir，不递归）。
+
+    ``nonempty`` 仅在存在文件或至少一个非空直接子目录时为真；空目录与只含空
+    子目录的残留不算有效。``subdir_count`` 为直接子目录数量，用于在多个有效
+    候选中优先选择内容更多的那个。所有权限/IO 异常转为空统计，不向外抛出。
+    """
+    info: dict[str, Any] = {
+        "exists": False,
+        "nonempty": False,
+        "subdir_count": 0,
+        "file_count": 0,
+        "error": "",
+    }
     try:
         if not path.is_dir():
-            return False, False
+            return info
+        info["exists"] = True
         entries = list(path.iterdir())
-    except OSError:
-        return False, False
+    except OSError as exc:
+        info["error"] = f"{type(exc).__name__}: {exc}"
+        return info
+    has_nonempty_child = False
     for entry in entries:
         try:
             if entry.is_file():
-                return True, True
-            if entry.is_dir() and any(entry.iterdir()):
-                return True, True
+                info["file_count"] += 1
+                has_nonempty_child = True
+            elif entry.is_dir():
+                info["subdir_count"] += 1
+                if any(entry.iterdir()):
+                    has_nonempty_child = True
         except OSError:
             continue
-    return True, False
+    info["nonempty"] = has_nonempty_child
+    return info
+
+
+def _workshop_dir_state(path: Path) -> tuple[bool, bool]:
+    """兼容辅助：返回 (目录存在, 含有效非空内容)。"""
+    info = _workshop_dir_info(path)
+    return bool(info["exists"]), bool(info["nonempty"])
 
 
 def _steam_source_label(source: str) -> str:
@@ -1190,11 +1232,15 @@ def detect_steam_workshop(
     """只读探测 Project Zomboid 工坊 108600 目录并记录命中来源。
 
     流程：注册表 Steam 根 → 默认安装根 → home Steam 根 → 各根
-    ``steamapps/libraryfolders.vdf``（新旧格式，apps 含 108600 优先）→ 轮询库下
-    ``steamapps/workshop/content/108600``，跳过空残留目录；全部未命中则轻量枚举盘符
-    检查常见顶层目录（可注入 ``drive_roots`` 做隔离测试/诊断）。返回的 ``source``
-    为 registry / libraryfolders.vdf / drive-fallback / default-steam-root /
-    home-steam-root / not-found 之一，并含详细 ``source_detail`` 与候选检查记录。
+    ``steamapps/libraryfolders.vdf``（新旧格式，apps 含 108600 优先）→ 检查所有
+    库下 ``steamapps/workshop/content/108600``；如无有效库候选，则轻量枚举盘符
+    检查常见顶层目录（不递归）。候选按规范化路径去重；空目录/仅空子目录的残留
+    视为无效。若有多个非空候选，选择直接子目录数量最多者（并列时文件数多者、
+    apps 含 108600 者、发现顺序靠前者优先），并在 ``matches`` 列出全部有效命中。
+
+    返回 ``source`` 为 registry / libraryfolders.vdf / drive_fallback /
+    default-steam-root / home-steam-root / not-found 之一，并含
+    ``source_detail``、``matches`` 与 ``candidates`` 检查记录。
     """
     explicit_home = home is not None
     home_path = Path(home).expanduser() if explicit_home else Path.home()
@@ -1209,27 +1255,64 @@ def detect_steam_workshop(
         include_global_defaults=include_global,
     )
     candidates_report: list[dict[str, Any]] = []
+    candidate_by_key: dict[str, dict[str, Any]] = {}
+    matches: list[dict[str, Any]] = []
+
+    def probe_candidate(
+        candidate: Path,
+        *,
+        source: str,
+        detail: str,
+        library_source: str,
+        steam_root: Path | str,
+        steam_root_source: str,
+        apps_has_108600: bool = False,
+        vdf_path: str = "",
+    ) -> None:
+        try:
+            key = _path_key(candidate)
+        except OSError:
+            key = os.path.normcase(str(candidate))
+        if key in candidate_by_key:
+            return
+        try:
+            info = _workshop_dir_info(candidate)
+        except OSError as exc:
+            # 权限不足、光驱未就绪、断开的网络盘/移动盘等：静默跳过该候选。
+            info = {
+                "exists": False,
+                "nonempty": False,
+                "subdir_count": 0,
+                "file_count": 0,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        report = {
+            "path": str(candidate),
+            "exists": bool(info.get("exists", False)),
+            "nonempty": bool(info.get("nonempty", False)),
+            "subdir_count": int(info.get("subdir_count", 0)),
+            "file_count": int(info.get("file_count", 0)),
+            "error": str(info.get("error", "")),
+            "library_source": library_source,
+            "source": source,
+            "source_detail": detail,
+            "steam_root": str(steam_root),
+            "steam_root_source": steam_root_source,
+            "apps_has_108600": bool(apps_has_108600),
+            "vdf_path": vdf_path,
+            "order": len(candidates_report),
+        }
+        candidates_report.append(report)
+        candidate_by_key[key] = report
+        if report["nonempty"]:
+            matches.append(report)
+
     for library in discovery["libraries"]:
         candidate = library["path"] / "steamapps" / "workshop" / "content" / _WORKSHOP_APP_ID
-        exists, nonempty = _workshop_dir_state(candidate)
-        root_source = library["steam_root_source"]
-        is_vdf = library["source"] == "libraryfolders.vdf"
-        candidates_report.append(
-            {
-                "path": str(candidate),
-                "exists": exists,
-                "nonempty": nonempty,
-                "library_source": library["source"],
-                "steam_root": str(library["steam_root"]),
-                "steam_root_source": root_source,
-                "apps_has_108600": bool(library["apps_has_108600"]),
-                "vdf_path": library["vdf_path"],
-            }
-        )
-        if not nonempty:
-            continue
-        if is_vdf:
+        if library["source"] == "libraryfolders.vdf":
+            root_source = library["steam_root_source"]
             source = "libraryfolders.vdf"
+            library_source = "libraryfolders.vdf"
             root_label = _steam_source_label(root_source)
             detail = (
                 f"{root_label} Steam 根目录 {library['steam_root']} 的 "
@@ -1244,30 +1327,83 @@ def detect_steam_workshop(
                 "default": "default-steam-root",
                 "home": "home-steam-root",
             }.get(root_source, "steam-root")
+            library_source = root_source
             detail = (
                 f"{_steam_source_label(root_source)} Steam 根目录 {library['path']} → {candidate}"
             )
+        probe_candidate(
+            candidate,
+            source=source,
+            detail=detail,
+            library_source=library_source,
+            steam_root=library["steam_root"],
+            steam_root_source=root_source,
+            apps_has_108600=library["apps_has_108600"],
+            vdf_path=library["vdf_path"],
+        )
+
+    def ordered_matches() -> list[dict[str, Any]]:
+        return sorted(
+            matches,
+            key=lambda item: (
+                -int(item["subdir_count"]),
+                -int(item["file_count"]),
+                0 if item["apps_has_108600"] else 1,
+                int(item["order"]),
+            ),
+        )
+
+    def result_for(chosen: dict[str, Any]) -> dict[str, Any]:
+        ordered = ordered_matches()
         return {
-            "workshop": str(candidate),
-            "source": source,
-            "source_detail": detail,
-            "steam_root": str(library["steam_root"]),
-            "steam_root_source": root_source,
-            "vdf_path": library["vdf_path"],
+            "workshop": chosen["path"],
+            "source": chosen["source"],
+            "source_detail": chosen["source_detail"],
+            "steam_root": chosen["steam_root"],
+            "steam_root_source": chosen["steam_root_source"],
+            "vdf_path": chosen["vdf_path"],
+            "subdir_count": chosen["subdir_count"],
+            "file_count": chosen["file_count"],
+            "matches": [
+                {
+                    "path": item["path"],
+                    "source": item["source"],
+                    "nonempty": item["nonempty"],
+                    "subdir_count": item["subdir_count"],
+                    "file_count": item["file_count"],
+                    "apps_has_108600": item["apps_has_108600"],
+                    "steam_root": item["steam_root"],
+                    "selected": item is chosen,
+                }
+                for item in ordered
+            ],
             "candidates": candidates_report,
             "vdf_files": discovery["vdf_files"],
         }
 
+    # 库候选若已有有效命中，先在这些候选中择优，不触发盘符遍历。
+    if matches:
+        return result_for(ordered_matches()[0])
+
     fallback_roots: list[Path] = []
+    seen_roots: set[str] = set()
     raw_drives = (
         list(drive_roots)
         if drive_roots is not None
         else (_windows_drive_roots() if include_global else [])
     )
     for raw_root in raw_drives:
-        root = _normalize_path_candidate(raw_root)
-        if root is not None and root not in fallback_roots:
-            fallback_roots.append(root)
+        try:
+            root = _normalize_path_candidate(raw_root)
+        except Exception:
+            root = None
+        if root is None:
+            continue
+        key = _path_key(root)
+        if key in seen_roots:
+            continue
+        seen_roots.add(key)
+        fallback_roots.append(root)
     for drive_root in fallback_roots:
         for template in _DRIVE_FALLBACK_TEMPLATES:
             candidate = (
@@ -1278,30 +1414,29 @@ def detect_steam_workshop(
                 / "content"
                 / _WORKSHOP_APP_ID
             )
-            exists, nonempty = _workshop_dir_state(candidate)
-            candidates_report.append(
-                {
-                    "path": str(candidate),
-                    "exists": exists,
-                    "nonempty": nonempty,
-                    "library_source": "drive-fallback",
-                    "steam_root": str(drive_root),
-                    "steam_root_source": "drive-fallback",
-                    "apps_has_108600": False,
-                    "vdf_path": "",
-                }
+            probe_candidate(
+                candidate,
+                source="drive_fallback",
+                detail=f"盘符兜底：{candidate}",
+                library_source="drive_fallback",
+                steam_root=drive_root,
+                steam_root_source="drive_fallback",
             )
-            if nonempty:
-                return {
-                    "workshop": str(candidate),
-                    "source": "drive-fallback",
-                    "source_detail": f"盘符兜底：{candidate}",
-                    "steam_root": str(drive_root),
-                    "steam_root_source": "drive-fallback",
-                    "vdf_path": "",
-                    "candidates": candidates_report,
-                    "vdf_files": discovery["vdf_files"],
-                }
+        # 可选：盘符根本身就含 steamapps/workshop/content/108600。
+        root_candidate = (
+            drive_root / "steamapps" / "workshop" / "content" / _WORKSHOP_APP_ID
+        )
+        probe_candidate(
+            root_candidate,
+            source="drive_fallback",
+            detail=f"盘符兜底：{root_candidate}",
+            library_source="drive_fallback",
+            steam_root=drive_root,
+            steam_root_source="drive_fallback",
+        )
+    if matches:
+        return result_for(ordered_matches()[0])
+
     detail = f"未找到有效的 108600 工坊目录（已检查 {len(candidates_report)} 个候选）"
     return {
         "workshop": "",
@@ -1310,6 +1445,9 @@ def detect_steam_workshop(
         "steam_root": "",
         "steam_root_source": "",
         "vdf_path": "",
+        "subdir_count": 0,
+        "file_count": 0,
+        "matches": [],
         "candidates": candidates_report,
         "vdf_files": discovery["vdf_files"],
     }

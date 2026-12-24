@@ -1486,7 +1486,7 @@ class OrderSnapshotAndVersionUiTests(GuiFixture):
             "game_version": "41.78.16",
             "game_version_source": "Zomboid/version.txt",
             "game_version_path": "C:/fake/Zomboid/version.txt",
-            "workshop_source": "drive-fallback",
+            "workshop_source": "drive_fallback",
             "workshop_detail": "盘符兜底：D:\\SteamLibrary\\steamapps\\workshop\\content\\108600",
         }
         with patch("ui.main_window.autodetect_game_directories", return_value=detected):
@@ -1497,8 +1497,8 @@ class OrderSnapshotAndVersionUiTests(GuiFixture):
         self.assertIn("自动识别版本 41.78.16", window.source_bar.version_hint.text())
         self.assertIn("已自动识别游戏版本 41.78.16", window.status_label.text())
         self.assertIn("自动探测完成", window.status_label.text())
-        self.assertIn("工坊来源：drive-fallback", window.status_label.text())
-        self.assertIn("drive-fallback", window.source_bar.source_hint.text())
+        self.assertIn("工坊来源：drive_fallback", window.status_label.text())
+        self.assertIn("drive_fallback", window.source_bar.source_hint.text())
         self.assertIn("D:\\SteamLibrary", window.source_bar.source_hint.toolTip())
         self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
         window.close()
