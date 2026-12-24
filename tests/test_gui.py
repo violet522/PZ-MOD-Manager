@@ -26,6 +26,7 @@ from PySide6.QtWidgets import QApplication, QPushButton
 
 from core.models import ISSUE_INCOMPATIBLE, LogParseResult, load_rules
 from core.exporter import render_default_backup
+from core.order_snapshot import build_order_snapshot
 from core.reference import render_diff_markdown
 from core.scanner import scan_mods
 from core.sorter import sort_mods
@@ -308,6 +309,62 @@ class ModTableModelTests(GuiFixture):
         # 不可用行没有启用行号，但仍可选中查看原因。
         self.assertEqual(model.data(model.index(row, 1), Qt.ItemDataRole.DisplayRole), "—")
         self.assertIn("不适用于目标版本", model.data(model.index(row, COL_MOD), Qt.ItemDataRole.ToolTipRole))
+
+    def test_disabled_order_preserved_and_newly_disabled_appended_bottom(self) -> None:
+        model = self.model
+        by_id = {mod.mod_id: mod for mod in self.scan.mods}
+        core_uid = by_id["CoreFramework"].uid
+        weapon_uid = by_id["WeaponPack"].uid
+        layer_names = {layer.id: layer.name for layer in self.rules.layers}
+
+        for uid in (core_uid, weapon_uid):
+            row = model.row_of_uid(uid)
+            self.assertTrue(
+                model.setData(
+                    model.index(row, COL_ENABLED),
+                    Qt.CheckState.Unchecked,
+                    Qt.ItemDataRole.CheckStateRole,
+                )
+            )
+        # 后禁用的 MOD 追加到禁用区底部。
+        self.assertEqual(model.disabled_uids_in_order(), [core_uid, weapon_uid])
+        self.assertEqual(model.uid_at(4), core_uid)
+        self.assertEqual(model.uid_at(5), weapon_uid)
+
+        # 重新启用会从禁用区移除并追加到启用区末尾。
+        row = model.row_of_uid(core_uid)
+        model.setData(
+            model.index(row, COL_ENABLED),
+            Qt.CheckState.Checked,
+            Qt.ItemDataRole.CheckStateRole,
+        )
+        self.assertEqual(model.enabled_uids_in_order()[-1], core_uid)
+        self.assertEqual(model.disabled_uids_in_order(), [weapon_uid])
+
+        # 再次禁用 core：位于 weapon 之后（底部）。
+        row = model.row_of_uid(core_uid)
+        model.setData(
+            model.index(row, COL_ENABLED),
+            Qt.CheckState.Unchecked,
+            Qt.ItemDataRole.CheckStateRole,
+        )
+        self.assertEqual(model.disabled_uids_in_order(), [weapon_uid, core_uid])
+        self.assertEqual(model.uid_at(model.rowCount() - 1), core_uid)
+
+        # apply_analysis 收到计划中的禁用顺序时，优先按该顺序恢复，
+        # 其余既有禁用项保持相对顺序；这里故意用与当前相反的顺序。
+        enabled_now = model.enabled_uids_in_order()
+        model.apply_analysis(
+            enabled_now,
+            enabled_now,
+            [],
+            self.sort,
+            layer_names,
+            disabled_uids=[core_uid, weapon_uid],
+        )
+        self.assertEqual(model.disabled_uids_in_order(), [core_uid, weapon_uid])
+        self.assertEqual(model.uid_at(4), core_uid)
+        self.assertEqual(model.uid_at(5), weapon_uid)
 
 
 class MainWindowWorkflowTests(GuiFixture):
@@ -1286,6 +1343,54 @@ class OrderSnapshotAndVersionUiTests(GuiFixture):
         self.assertEqual(window.status_dot.property("tone"), "info")
         window.close()
 
+    def test_manual_state_load_restores_disabled_order_and_rows(self) -> None:
+        window = self.make_window("valid")
+        self.scan_window(window)
+        expected_enabled = [
+            "CoreFramework",
+            "WeaponPack",
+            "MechanicsTweaks",
+            "MapExpansion",
+        ]
+        # 禁用顺序故意与扫描结果的名称顺序相反：快照应严格恢复该顺序并置于启用区之后。
+        snapshot = build_order_snapshot(
+            "42.13.1",
+            expected_enabled,
+            [],
+            [],
+            disabled_mod_ids=["ChineseWeapons", "ChineseAlt"],
+        )
+        self.assertTrue(
+            window._apply_snapshot_to_current_scan(snapshot, origin="manual")
+        )
+        self.wait_analysis(window)
+        by_id = {mod.mod_id: mod for mod in window._scan_result.mods}
+        by_uid = {mod.uid: mod for mod in window._scan_result.mods}
+        model = window.mod_model
+        self.assertEqual(
+            [by_uid[uid].mod_id for uid in model.enabled_uids_in_order()],
+            expected_enabled,
+        )
+        self.assertEqual(
+            [by_uid[uid].mod_id for uid in model.disabled_uids_in_order()],
+            ["ChineseWeapons", "ChineseAlt"],
+        )
+        self.assertEqual(
+            window._disabled_mod_ids_in_ui_order(),
+            ["ChineseWeapons", "ChineseAlt"],
+        )
+        # 启用区 4 行之后，按快照禁用顺序排两行且保持可勾选状态为未启用。
+        self.assertEqual(model.rowCount(), 6)
+        self.assertEqual(model.uid_at(4), by_id["ChineseWeapons"].uid)
+        self.assertEqual(model.uid_at(5), by_id["ChineseAlt"].uid)
+        self.assertFalse(model.is_enabled(by_id["ChineseWeapons"].uid))
+        self.assertFalse(model.is_enabled(by_id["ChineseAlt"].uid))
+        self.assertIn("已载入状态快照：启用 4、禁用 2、锁定 0", window.status_label.text())
+        self.assertNotIn("新 MOD", window.status_label.text())
+        self.assertNotIn("已跳过", window.status_label.text())
+        self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
+        window.close()
+
     def test_bootstrap_auto_detects_version_but_cli_pin_wins(self) -> None:
         base = self.sample / "valid"
         detected = {
@@ -1385,7 +1490,8 @@ class OrderSnapshotAndVersionUiTests(GuiFixture):
             new_root = base / "local" / "mods" / "NewArrival"
             (new_root / "media" / "lua" / "shared").mkdir(parents=True)
             (new_root / "mod.info").write_text(
-                "name=New Arrival\nid=NewArrival\nversion=1.0.3\n", encoding="utf-8"
+                # 名称刻意排在旧禁用 MOD 之前，用来证明“新 MOD 追加到底部”不是按名称排序。
+                "name=AAA New Arrival\nid=NewArrival\nversion=1.0.3\n", encoding="utf-8"
             )
             (new_root / "media" / "lua" / "shared" / "NewArrival.lua").write_text(
                 "-- new arrival\n", encoding="utf-8"
@@ -1403,6 +1509,11 @@ class OrderSnapshotAndVersionUiTests(GuiFixture):
             self.assertFalse(model.is_locked(new_uid))
             self.assertFalse(model.is_enabled(by_id["ChineseWeapons"].uid))
             self.assertEqual(model.enabled_uids_in_order(), [by_id[mid].uid for mid in expected_order])
+            self.assertEqual(
+                model.disabled_uids_in_order(),
+                [by_id["ChineseWeapons"].uid, new_uid],
+            )
+            self.assertEqual(model.uid_at(model.rowCount() - 1), new_uid)
             self.assertEqual(window._locked_uids, [cn_uid])
             self.assertEqual(window._ignored_keys, ["auto-ignore-key"])
             self.assertEqual(window._analysis.ignored_keys, ["auto-ignore-key"])
@@ -1410,7 +1521,7 @@ class OrderSnapshotAndVersionUiTests(GuiFixture):
             merged_state = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(merged_state["enabled_mod_ids"], expected_order)
             self.assertEqual(
-                set(merged_state["disabled_mod_ids"]), {"ChineseWeapons", "NewArrival"}
+                merged_state["disabled_mod_ids"], ["ChineseWeapons", "NewArrival"]
             )
             self.assertEqual(merged_state["locked_mod_ids"], ["ChineseAlt"])
             self.assertEqual(merged_state["ignored_keys"], ["auto-ignore-key"])
@@ -1428,6 +1539,12 @@ class OrderSnapshotAndVersionUiTests(GuiFixture):
             self.assertEqual(window._analysis.sort_result.order, expected_order)
             self.assertEqual(window._locked_uids, [cn_uid])
             self.assertFalse(model.is_enabled(by_id["NewArrival"].uid))
+            self.assertEqual(
+                model.disabled_uids_in_order(), [by_id["NewArrival"].uid]
+            )
+            self.assertEqual(
+                model.uid_at(model.rowCount() - 1), by_id["NewArrival"].uid
+            )
             self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
             removed_state = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(removed_state["enabled_mod_ids"], expected_order)
@@ -1456,6 +1573,14 @@ class OrderSnapshotAndVersionUiTests(GuiFixture):
                 [reopened_by_id[mid].uid for mid in expected_order],
             )
             self.assertFalse(reopened.mod_model.is_enabled(reopened_by_id["NewArrival"].uid))
+            self.assertEqual(
+                reopened.mod_model.disabled_uids_in_order(),
+                [reopened_by_id["NewArrival"].uid],
+            )
+            self.assertEqual(
+                reopened.mod_model.uid_at(reopened.mod_model.rowCount() - 1),
+                reopened_by_id["NewArrival"].uid,
+            )
             self.assertEqual(reopened._locked_uids, [reopened_by_id["ChineseAlt"].uid])
             self.assertEqual(reopened._ignored_keys, ["auto-ignore-key"])
             self.assertEqual(reopened._analysis.ignored_keys, ["auto-ignore-key"])

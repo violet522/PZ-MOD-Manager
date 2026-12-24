@@ -205,6 +205,49 @@ class GameVersionDetectionTests(unittest.TestCase):
             self.assertEqual(detected["game_version_source"], "")
             self.assertEqual(detected["game_version_path"], "")
 
+    def test_logs_coop_console_and_secondary_library_appmanifest_are_read_only(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pzmm_ver_logs_coop_") as temp:
+            home = Path(temp)
+            coop = home / "Zomboid" / "Logs" / "coop-console.txt"
+            _write(coop, "LOG  : General , 1700000000000> version=42.13.1 demo=false\n")
+            before = coop.read_bytes()
+            info = autodetect_game_version(home)
+            self.assertEqual(info["version"], "42.13.1")
+            self.assertIn("coop-console.txt", info["source"])
+            self.assertEqual(Path(info["source_path"]), coop)
+            self.assertEqual(coop.read_bytes(), before)
+
+        with tempfile.TemporaryDirectory(prefix="pzmm_ver_vdf_manifest_") as temp:
+            case = Path(temp)
+            home = case / "home"
+            (home / "Zomboid" / "mods").mkdir(parents=True)
+            c_steam = home / ".steam" / "steam"
+            d_library = case / "D" / "SteamLibrary"
+            manifest = d_library / "steamapps" / "appmanifest_108600.acf"
+            _write(
+                manifest,
+                '"AppState"\n{\n'
+                '\t"appid"\t\t"108600"\n'
+                '\t"buildid"\t\t"999999"\n'
+                '\t"version"\t\t"42.20.2"\n'
+                '\t"installdir"\t\t"ProjectZomboid"\n'
+                "}\n",
+            )
+            escaped_library = str(d_library).replace("\\", "\\\\")
+            _write(
+                c_steam / "steamapps" / "libraryfolders.vdf",
+                '"libraryfolders"\n{\n'
+                f'\t"1" {{ "path" "{escaped_library}" "apps" {{ "108600" "1" }} }}\n'
+                "}\n",
+            )
+            before = manifest.read_bytes()
+            info = autodetect_game_version(home)
+            # 副盘库通过 VDF 发现后，读取其 appmanifest 的显式 version 字段（不把 buildid 当版本）。
+            self.assertEqual(info["version"], "42.20.2")
+            self.assertEqual(info["source"], "appmanifest_108600.acf")
+            self.assertEqual(Path(info["source_path"]), manifest)
+            self.assertEqual(manifest.read_bytes(), before)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

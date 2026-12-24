@@ -92,6 +92,7 @@ class ModTableModel(QAbstractTableModel):
         self._mods_by_uid: dict[str, ModInfo] = {}
         self._mods_order: list[str] = []
         self._enabled_order: list[str] = []
+        self._disabled_order: list[str] = []
         self._enabled_set: set[str] = set()
         self._locked_uids: set[str] = set()
         self._layer_id_by_mod: dict[str, str] = {}
@@ -108,6 +109,8 @@ class ModTableModel(QAbstractTableModel):
         locked_uids: Iterable[str] | None = None,
         sort_result: SortResult | None = None,
         layer_names: dict[str, str] | None = None,
+        *,
+        disabled_uids: Iterable[str] = (),
     ) -> None:
         mods_list = list(mods)
         self.beginResetModel()
@@ -126,6 +129,7 @@ class ModTableModel(QAbstractTableModel):
         for uid in self._mods_order:
             if uid in self._enabled_set and uid not in self._enabled_order:
                 self._enabled_order.append(uid)
+        self._rebuild_disabled_order(preferred=disabled_uids)
         self._locked_uids = {
             uid
             for uid in (locked_uids or [])
@@ -141,7 +145,10 @@ class ModTableModel(QAbstractTableModel):
         locked_uids: Iterable[str],
         sort_result: SortResult,
         layer_names: dict[str, str] | None = None,
+        *,
+        disabled_uids: Iterable[str] = (),
     ) -> None:
+        previous_disabled = list(self._disabled_order)
         self.beginResetModel()
         self._enabled_set = {
             uid
@@ -155,11 +162,38 @@ class ModTableModel(QAbstractTableModel):
         for uid in self._mods_order:
             if uid in self._enabled_set and uid not in self._enabled_order:
                 self._enabled_order.append(uid)
+        self._rebuild_disabled_order(
+            preferred=disabled_uids, previous=previous_disabled
+        )
         self._locked_uids = {
             uid for uid in locked_uids if uid in self._enabled_set
         }
         self._apply_sort_metadata(sort_result, layer_names)
         self.endResetModel()
+
+    def _rebuild_disabled_order(
+        self,
+        preferred: Iterable[str] = (),
+        previous: Iterable[str] = (),
+    ) -> None:
+        """恢复/保留禁用区相对顺序；新禁用的 MOD 追加到底部。"""
+        ordered: list[str] = []
+
+        def add(uid: str) -> None:
+            if (
+                uid in self._mods_by_uid
+                and uid not in self._enabled_set
+                and uid not in ordered
+            ):
+                ordered.append(uid)
+
+        for uid in preferred:
+            add(uid)
+        for uid in previous:
+            add(uid)
+        for uid in self._mods_order:
+            add(uid)
+        self._disabled_order = ordered
 
     def _apply_sort_metadata(
         self, sort_result: SortResult | None, layer_names: dict[str, str] | None
@@ -186,7 +220,7 @@ class ModTableModel(QAbstractTableModel):
         if parent.isValid():
             return 0
         return len(self._enabled_order) + sum(
-            1 for uid in self._mods_order if uid not in self._enabled_set
+            1 for uid in self._disabled_order
         )
 
     def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
@@ -199,9 +233,12 @@ class ModTableModel(QAbstractTableModel):
             return None
         if row < len(self._enabled_order):
             return self._enabled_order[row]
-        disabled = [uid for uid in self._mods_order if uid not in self._enabled_set]
         index = row - len(self._enabled_order)
-        return disabled[index] if index < len(disabled) else None
+        return (
+            self._disabled_order[index]
+            if index < len(self._disabled_order)
+            else None
+        )
 
     def _row_of_uid(self, uid: str) -> int:
         if uid in self._enabled_set:
@@ -209,9 +246,8 @@ class ModTableModel(QAbstractTableModel):
                 return self._enabled_order.index(uid)
             except ValueError:
                 return -1
-        disabled = [item for item in self._mods_order if item not in self._enabled_set]
         try:
-            return len(self._enabled_order) + disabled.index(uid)
+            return len(self._enabled_order) + self._disabled_order.index(uid)
         except ValueError:
             return -1
 
@@ -233,6 +269,9 @@ class ModTableModel(QAbstractTableModel):
 
     def enabled_uids_in_order(self) -> list[str]:
         return list(self._enabled_order)
+
+    def disabled_uids_in_order(self) -> list[str]:
+        return list(self._disabled_order)
 
     def is_enabled(self, uid: str) -> bool:
         return uid in self._enabled_set
@@ -387,11 +426,19 @@ class ModTableModel(QAbstractTableModel):
             return
         if enabled:
             self._enabled_set.add(uid)
+            self._disabled_order = [
+                item for item in self._disabled_order if item != uid
+            ]
             if uid not in self._enabled_order:
                 self._enabled_order.append(uid)
         else:
             self._enabled_set.discard(uid)
             self._enabled_order = [item for item in self._enabled_order if item != uid]
+            # 用户主动禁用的 MOD 追加到禁用区底部。
+            self._disabled_order = [
+                item for item in self._disabled_order if item != uid
+            ]
+            self._disabled_order.append(uid)
             self._locked_uids.discard(uid)
         self.endResetModel()
 

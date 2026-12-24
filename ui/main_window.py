@@ -162,6 +162,7 @@ class MainWindow(QMainWindow):
         self._order_job = ""
         self._pending_order_notice = ""
         self._pending_order_notice_missing = False
+        self._pending_disabled_uids: list[str] = []
         self._autosave_job = ""
         self._pending_autosave: dict[str, Any] | None = None
         self._auto_state_job = ""
@@ -858,6 +859,7 @@ class MainWindow(QMainWindow):
             self._auto_state_job = ""
         self._auto_state_pending = False
         self._auto_load_after_save = False
+        self._pending_disabled_uids = []
         workshop = self.source_bar.workshop_path()
         local = self.source_bar.local_path()
         function = scan_task(
@@ -899,6 +901,7 @@ class MainWindow(QMainWindow):
         self._ignored_keys = []
         self._pending_order_notice = ""
         self._pending_order_notice_missing = False
+        self._pending_disabled_uids = []
         self._log_result = None
         self.log_view.clear_result()
         self.export_drawer.clear_saved()
@@ -962,6 +965,7 @@ class MainWindow(QMainWindow):
         base_order_uids: list[str],
         status_text: str,
         selected_uid: str | None = None,
+        disabled_uids: list[str] | None = None,
     ) -> None:
         if self._scan_result is None or self._rules is None:
             return
@@ -970,6 +974,9 @@ class MainWindow(QMainWindow):
             self._analysis_job = ""
         if selected_uid is not None:
             self._selected_uid = selected_uid
+        self._pending_disabled_uids = (
+            list(disabled_uids) if disabled_uids is not None else []
+        )
         enabled = [uid for uid in self._enabled_uids if any(mod.uid == uid for mod in self._scan_result.mods)]
         enabled_set = set(enabled)
         self._enabled_uids = enabled
@@ -992,6 +999,8 @@ class MainWindow(QMainWindow):
 
     def _commit_analysis(self, result: AnalysisResult) -> None:
         """把成功结果应用到模型/面板，并记录可回滚的已提交状态。"""
+        pending_disabled = list(self._pending_disabled_uids)
+        self._pending_disabled_uids = []
         self._analysis = result
         self._enabled_uids = list(result.enabled_uids)
         self._order_uids = list(result.order_uids)
@@ -1007,6 +1016,7 @@ class MainWindow(QMainWindow):
                 self._locked_uids,
                 layer_result,
                 self._layer_names,
+                disabled_uids=pending_disabled,
             )
             self._select_uid_inner(self._selected_uid)
         finally:
@@ -1138,6 +1148,7 @@ class MainWindow(QMainWindow):
         self._analysis_job = ""
         self._pending_order_notice = ""
         self._pending_order_notice_missing = False
+        self._pending_disabled_uids = []
         self._hide_progress_if_idle()
         self._restore_committed_after_failure()
         self._set_status(f"分析失败，已恢复上一次有效预览：{message}", "error")
@@ -1756,6 +1767,7 @@ class MainWindow(QMainWindow):
             mode="manual",
             base_order_uids=list(plan.order_uids),
             selected_uid=selected,
+            disabled_uids=list(plan.disabled_uids),
             status_text=(
                 "正在自动恢复上次状态并重新校验硬约束…"
                 if origin == "auto"

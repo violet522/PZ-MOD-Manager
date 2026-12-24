@@ -10,13 +10,13 @@ GitHub 仓库：<https://github.com/violet522/PZ-MOD-Manager>
 
 ## 下载发布版（GitHub Releases）
 
-- [最新发布](https://github.com/violet522/PZ-MOD-Manager/releases/latest) · [v1.6.0 发布页](https://github.com/violet522/PZ-MOD-Manager/releases/tag/v1.6.0)
-- **推荐**：[PZModManager-windows-x64.zip](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.6.0/PZModManager-windows-x64.zip)（约 42.3 MB）。下载后**完整解压**，双击 `PZModManager\PZModManager.exe`；必须保留同级 `_internal` 文件夹。
-- [PZModManager.exe](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.6.0/PZModManager.exe)（约 1.9 MB）：仅用于更新已经解压的目录版主程序，**不能单独运行**；替换 EXE 后请保留原有 `_internal`。
-- [SHA256SUMS.txt](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.6.0/SHA256SUMS.txt)：发布资产校验值。PowerShell 可用 `Get-FileHash .\PZModManager-windows-x64.zip -Algorithm SHA256` 本地核对。
+- [最新发布](https://github.com/violet522/PZ-MOD-Manager/releases/latest) · [v1.6.1 发布页](https://github.com/violet522/PZ-MOD-Manager/releases/tag/v1.6.1)
+- **推荐**：[PZModManager-windows-x64.zip](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.6.1/PZModManager-windows-x64.zip)（约 42.4 MB）。下载后**完整解压**，双击 `PZModManager\PZModManager.exe`；必须保留同级 `_internal` 文件夹。
+- [PZModManager.exe](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.6.1/PZModManager.exe)（约 1.9 MB）：仅用于更新已经解压的目录版主程序，**不能单独运行**；替换 EXE 后请保留原有 `_internal`。
+- [SHA256SUMS.txt](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.6.1/SHA256SUMS.txt)：发布资产校验值。PowerShell 可用 `Get-FileHash .\PZModManager-windows-x64.zip -Algorithm SHA256` 本地核对。
 - 发布资产附在 GitHub Release 中，不提交到 Git 历史；`dist/`、`.venv/`、缓存与临时日志已写入 `.gitignore`，请勿从源码仓库直接寻找可执行文件。
 
-本版本发布说明见 [docs/RELEASE_NOTES_v1.6.0.md](docs/RELEASE_NOTES_v1.6.0.md)；历史版本见 [v1.5.0](docs/RELEASE_NOTES_v1.5.0.md)、[v1.4.0](docs/RELEASE_NOTES_v1.4.0.md)、[v1.3.0](docs/RELEASE_NOTES_v1.3.0.md)、[v1.2.0](docs/RELEASE_NOTES_v1.2.0.md)、[v1.1.0](docs/RELEASE_NOTES_v1.1.0.md) 与 [v1.0.0](docs/RELEASE_NOTES_v1.0.0.md)。
+本版本发布说明见 [docs/RELEASE_NOTES_v1.6.1.md](docs/RELEASE_NOTES_v1.6.1.md)；历史版本见 [v1.6.0](docs/RELEASE_NOTES_v1.6.0.md)、[v1.5.0](docs/RELEASE_NOTES_v1.5.0.md)、[v1.4.0](docs/RELEASE_NOTES_v1.4.0.md)、[v1.3.0](docs/RELEASE_NOTES_v1.3.0.md)、[v1.2.0](docs/RELEASE_NOTES_v1.2.0.md)、[v1.1.0](docs/RELEASE_NOTES_v1.1.0.md) 与 [v1.0.0](docs/RELEASE_NOTES_v1.0.0.md)。
 
 ## 源码运行（快速开始）
 
@@ -289,13 +289,14 @@ MyMod/
   ```
 
   - `enabled_mod_ids`：已启用模组，按当前界面顺序（先加载的在前）；
-  - `disabled_mod_ids`：明确禁用的已扫描可启用模组；**新安装但尚未记录的 MOD 不在此列表**，只在增量合并时识别为“新 MOD”并默认未启用；
+  - `disabled_mod_ids`：明确禁用的已扫描可启用模组，按当前界面禁用区顺序；**新安装但尚未记录的 MOD 不在此列表**，只在增量合并时识别为“新 MOD”并默认未启用、追加到禁用区底部；
   - `locked_mod_ids`：被锁定且在启用列表中的 `mod_id`，按界面顺序；
   - `ignored_keys`：当前已忽略诊断的 `group_key` 列表（无则空数组）；
   - `target_version`：保存时顶栏的目标版本（经 `normalize_version_text()` 规范化）。
 - **增量合并**（手动“载入状态”与每次重新扫描自动套用同一逻辑）：
-  - 快照已记录的启用/禁用 MOD 按 `mod_id` 大小写不敏感匹配（同 ID 多副本按出现次数逐个占用），恢复启用、禁用、相对顺序与锁定；然后触发后台 `reanalysis_task(mode="manual", base_order_uids=快照启用顺序, locked_uids=锁定项)` 重新校验硬约束。
-  - **新发现的 MOD**（当前有、快照没有）：默认设为未启用，不改动/不清空原有启用顺序；状态栏显示“**检测到 N 个新 MOD，已保留原有排序与启用状态**（默认未启用）：…”；新 MOD 会进入之后的自动保存 `disabled_mod_ids`。
+  - 快照已记录的启用/禁用 MOD 按 `mod_id` 大小写不敏感匹配（同 ID 多副本按出现次数逐个占用），恢复启用/禁用状态、**启用区与禁用区的相对顺序**以及锁定状态；然后触发后台 `reanalysis_task(mode="manual", base_order_uids=快照启用顺序, locked_uids=锁定项)` 重新校验硬约束。
+  - **新发现的 MOD**（当前有、快照没有）：默认设为未启用，不改动/不清空原有启用区与禁用区顺序，并**追加到表格禁用区底部**；状态栏显示“**检测到 N 个新 MOD，已保留原有排序与启用状态**（默认未启用）：…”；新 MOD 会进入之后的自动保存 `disabled_mod_ids`。
+  - 用户主动禁用的 MOD 同样追加到禁用区底部；重新启用时从禁用区移除并追加到启用区末尾。
   - **已移除的 MOD**（快照有、当前没有）：跳过并在状态栏提示数量与名称“已跳过 N 个已移除或不可用的 MOD：…”；不报错崩溃，其余项继续恢复。
   - 若快照顺序违反当前硬约束，保留快照顺序但明确显示硬约束错误并锁定导出；快照本身不替代校验。载入旧版 v1.3.0 `pz-mod-order/1`（没有 `disabled_mod_ids`）仍兼容：未在旧快照启用列表里的当前 MOD 视为新 MOD 默认未启用。
   - 目标版本不同：不修改当前目标版本，但警告并提示核对硬约束/B42 分层；锁定项不在启用列表等异常会温和提示并忽略。
@@ -452,6 +453,8 @@ pz_mod_manager/
 ├── docs/SHA256SUMS-v1.5.0.txt    # v1.5.0 ZIP / EXE 的 SHA-256
 ├── docs/RELEASE_NOTES_v1.6.0.md  # v1.6.0 发布说明与校验值
 ├── docs/SHA256SUMS-v1.6.0.txt    # v1.6.0 ZIP / EXE 的 SHA-256
+├── docs/RELEASE_NOTES_v1.6.1.md  # v1.6.1 发布说明与校验值
+├── docs/SHA256SUMS-v1.6.1.txt    # v1.6.1 ZIP / EXE 的 SHA-256
 └── docs/regression_results.json  # 最近一次 4/4 Mock 回归结果
 ```
 
@@ -473,7 +476,15 @@ pz_mod_manager/
 .\.venv\Scripts\pyinstaller.exe --noconfirm --clean --distpath dist --workpath build\_pyinstaller build\pz_mod_manager.spec
 ```
 
-测试覆盖 **116 个用例**：v1.5.0 的 110 项之外，v1.6.0 扩展 `tests/test_steam_detection.py` 至 15 项，覆盖新旧 VDF 与双反斜杠还原、C 盘 Steam 本体 + VDF 指向副盘库、apps 未记录 108600 仍检查库、VDF 缺失/损坏时盘符兜底、空 C 残留与 D 非空目录优先、旧版数字键 VDF、注册表/默认/用户目录优先级与异常容忍、来源记录、Windows 注册表键读取/异常吞掉（`winreg` 模拟），以及本次新增的：全部 7 类盘符模板（6 个常见路径 + 可选盘符根）、多个非空库/盘符候选按直接子目录数量择优、`matches` 全部命中记录、库候选与盘符候选的路径去重、`PermissionError`/`OSError` 异常盘符静默跳过、`GetLogicalDrives()` 枚举及失败回退、未挂载/无权限盘符跳过。测试使用注入的假盘符根（不写真实盘符）并保留一条真实 Windows 路径字面量解析断言。
+测试覆盖 **119 个用例**：v1.6.0 的 116 项之外，批次 1 核心功能闭环审计新增 3 项：`test_disabled_order_preserved_and_newly_disabled_appended_bottom`（模型级别：禁用区相对顺序保留、新禁用追加底部、重新启用移除并追加到启用区末尾、`apply_analysis(disabled_uids=...)` 按计划顺序恢复）、`test_manual_state_load_restores_disabled_order_and_rows`（GUI 手动载入快照恢复快照中的禁用顺序，而非扫描名称顺序）、`test_logs_coop_console_and_secondary_library_appmanifest_are_read_only`（`Zomboid/Logs/coop-console.txt` 与 VDF 副盘库 `appmanifest_108600.acf` 显式 version 字段、只读不改文件）。同时强化自动持久化 GUI 测试：新 MOD 名称 `AAA New Arrival` 排在旧禁用项之前，仍被追加到禁用区底部；快照恢复两个旧禁用 MOD 顺序、移除与重开后的顺序均有断言。
+
+## v1.6.1 核心功能闭环审计（2026-12-24）
+
+本版本对批次 1 三个模块做逐项验证，并补齐“新 MOD 追加到底部”与“禁用区相对顺序恢复”的实现缺口：
+
+1. **统一增量快照**：`pz-mod-state/1` 含 `enabled_mod_ids`（当前启用顺序）、`disabled_mod_ids`（当前禁用区顺序）、`locked_mod_ids`、`ignored_keys`、`target_version`；大小写不敏感匹配；老 MOD 恢复启用/禁用、启用区与禁用区相对顺序、锁定；新 MOD 默认未启用并**追加到禁用区底部**（`ModTableModel._disabled_order`、`apply_analysis(disabled_uids=...)`、`MainWindow._pending_disabled_uids`）；已移除 MOD 跳过并提示数量；自动 `last_state.json` 与手动“保存状态/载入状态”均保留。用户主动禁用追加禁用区底部，重新启用追加启用区末尾。
+2. **自动读取游戏版本**：只读探测显式日志、用户 `Zomboid/console.txt` / `coop-console.txt`（含 `Logs/` 子目录）头部、用户 `version.txt`、Steam 安装目录标记与 `appmanifest_108600.acf` 显式 version 字段（副盘 VDF 库同样生效）；经 `normalize_version_text()` 校验，仅接受 40–42；启动/自动探测在未 CLI `--version` 时填入 `version_combo`，失败静默回退并温和提示、CLI 优先。
+3. **单机清单 / default.txt / Diff**：纯 ID 清单支持换行、`;`、`,`（剪贴板/`.txt`）且严格按 `SortResult.order`；`default.txt` 仅显式另存为，结构为 `VERSION = 1,` / `mods` / `maps`，拒绝 `%userprofile%/Zomboid/mods/default.txt` 及保护目录；仅 `sort_result.ok` 且无未忽略阻断 ERROR（`order_export_blockers`）允许导出；只读 Diff 支持 report JSON、纯 ID TXT、只读 INI，输出新增/移除/相对顺序变化并可复制 Markdown；导出写盘、Diff 解析、快照读写与自动状态均在 `TaskManager` 后台 Worker。
 
 ## v1.6.0 盘符轻量遍历兜底增强摘要（2026-12-24）
 
@@ -517,6 +528,7 @@ pz_mod_manager/
 - **v1.5.0 打包版实测**：Windows 原生启动最终 `dist\PZModManager\PZModManager.exe`（页脚 `PZ Mod Manager 1.5.0 · PySide6`；初始保存/载入状态禁用、版本提示“未自动识别版本，请手动确认”）。本机没有 Steam/工坊配置，点击“自动探测”安全返回“未找到工坊 108600，可手动选择或保留留空”，无崩溃/无弹窗；多盘符命中由 9 项注入式自动化测试覆盖（测试不写真实盘符/注册表）。验证用 `debug.log` 已删除。
 - **发布包清理**：已删除构建/启动验证残留的 `debug.log`、`last_state.json`；最终 v1.5.0 目录版 160 个文件、约 108.3 MB（exe 本体 1,961,042 B，其余为 `_internal` 中的 Qt/Python 运行库与内置 `rules.json`）；最终 ZIP 160 个文件条目、44,382,352 B（约 42.3 MB），CRC 校验通过。ZIP 与发布目录中均无 `last_state.json`、`debug.log`、`__pycache__`、`.pytest_cache`、测试、示例数据、截图、文档、spec 或 `.venv`。
 - **v1.6.0 构建与验收**：PyInstaller onedir 重建成功；因新增只读 `GetLogicalDrives()` 盘符枚举，`_internal` 新增 `_ctypes.pyd` 与 `libffi-8.dll`，目录版/ZIP 共 **162 个文件**（约 108.4 MB / 42.4 MB；exe 本体 1,976,074 B）。ZIP 162 个条目、44,480,216 B，CRC 校验通过；无 `last_state.json`、`debug.log`、`__pycache__`、测试/示例/截图/文档/spec/`.venv`。**本轮 CUA 桌面服务在启动打包版时多次超时（桌面存在既有系统“打开文件 - 安全警告”对话框），未完成 v1.6.0 原生 GUI 交互冒烟**；因此没有宣称原生运行通过。探测/去重/择优/异常跳过逻辑由 116 项自动化测试（15 项 Steam 探测测试）覆盖，EXE 构建与哈希已校验，可在后续桌面会话复验。
+- **v1.6.1 构建与验收**：PyInstaller onedir 重建成功；目录版/ZIP 共 **162 个文件**，EXE 1,976,916 B；ZIP 162 个条目、44,481,075 B（约 42.4 MB），CRC 校验通过；无 `last_state.json`、`debug.log`、`__pycache__`、测试/示例/截图/文档/spec/`.venv`；内置 `rules.json` 与源码一致。**CUA 桌面服务仍超时（既有系统“打开文件 - 安全警告”对话框未触碰），未完成 v1.6.1 原生 GUI 交互冒烟**；行为由 119 项自动化测试覆盖，不宣称原生运行实测通过。
 - `debug.log` 是当前系统输入法（搜狗 IME）在窗口获得焦点时写入启动目录的第三方诊断日志，不是本程序生成，也不参与运行；若你本机再次启动后它出现在 `dist\PZModManager\`，重新压缩前删除即可，不要把它当作发布文件。
 - `build/pz_mod_manager.spec` 只定义 onedir 构建；不再分发会触发临时目录解压问题的 onefile exe。修改代码后按上面的 PyInstaller 命令重建，再整体分发 `dist/PZModManager/` 文件夹或重新压缩。
 
@@ -542,7 +554,7 @@ pz_mod_manager/
 | 高风险文件覆盖 + `translate/` 不误报 | PASS | `issues` 的 `media/lua/server/items/distributions.lua` 报 ERROR（ConflictCoreA / NeedsMissing / ConflictCoreB）；`valid` 的 3 个模组共享原始翻译路径，但待检清单 0、翻译类 FILE_OVERWRITE 0 |
 | 锁定后智能排序 | PASS | 手动把 ChineseAlt 移到 MapExpansion 前；锁定 ChineseAlt 后智能排序保持其在第 4 位（`locked_ids=['ChineseAlt']`）；解锁后恢复 MapExpansion → ChineseAlt |
 
-v1.0.0 验收记录：`pytest -q` → **63 passed**；`tests/run_regression_checks.py` → **4/4 PASS**。当前 v1.6.0 全量测试结果见上方“测试与构建”和发布说明。
+v1.0.0 验收记录：`pytest -q` → **63 passed**；`tests/run_regression_checks.py` → **4/4 PASS**。当前 v1.6.1 全量测试结果见上方“测试与构建”和发布说明（119 passed）。
 
 ## 已知边界
 
@@ -555,7 +567,7 @@ v1.0.0 验收记录：`pytest -q` → **63 passed**；`tests/run_regression_chec
 
 ---
 
-PZ Mod Manager 1.6.0 · PySide6 · 全程本地离线
+PZ Mod Manager 1.6.1 · PySide6 · 全程本地离线
 
 
 
