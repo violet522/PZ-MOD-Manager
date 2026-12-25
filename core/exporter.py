@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import tempfile
@@ -24,7 +25,7 @@ from .scanner import normalize_version_text
 
 
 TOOL_NAME = "PZ Mod Manager"
-TOOL_VERSION = "1.7.1"
+TOOL_VERSION = "1.8.0"
 REPORT_SCHEMA = "pz-mod-manager-report/1"
 PRESET_SCHEMA = "pz-mod-manager-preset/1"
 SINGLEPLAYER_MANIFEST_FORMATS = ("newline", "semicolon", "comma")
@@ -331,18 +332,38 @@ def build_report_data(
             ],
             "default_layer_id": rules.default_layer_id,
             "manual_overrides": rules.manual_overrides.to_dict(),
+            "optional_after": copy.deepcopy(rules.optional_after),
+            "optional_before": copy.deepcopy(rules.optional_before),
+            "skipped_optional_rules": list(sort_result.skipped_optional_rules),
             "ignore_path_substrings": list(
                 rules.conflict_detection.ignore_path_substrings
             ),
             "high_risk_paths": list(rules.conflict_detection.high_risk_paths),
             "ignored_conflict_keys": sorted(set(ignored_keys)),
             "precedence": [
-                "require",
-                "loadModAfter",
-                "loadModBefore",
-                "manual_overrides",
+                "require (hard)",
+                "loadModAfter / loadModBefore (conditional: both enabled)",
+                "manual_overrides.force_layer (hard)",
+                "manual_overrides.force_after / force_before (conditional: both enabled)",
+                "optional_after / optional_before / after_if_present (conditional: both enabled)",
                 "layers.priority",
             ],
+            "constraint_semantics": {
+                "hard": [
+                    "require",
+                    "incompatible (both enabled)",
+                    "manual_overrides.force_layer",
+                    "active order cycles",
+                ],
+                "optional_order": [
+                    "loadModAfter",
+                    "loadModBefore",
+                    "manual_overrides.force_after",
+                    "manual_overrides.force_before",
+                    "optional_after",
+                    "optional_before",
+                ],
+            },
         },
         "summary": {
             "mods_total": len(mods),
@@ -358,6 +379,7 @@ def build_report_data(
             "infos": check_result.info_count,
             "ignored_conflicts": check_result.ignored_count,
             "ignored_errors": check_result.ignored_error_count,
+            "skipped_optional_rules": len(sort_result.skipped_optional_rules),
             "log_errors": sum(1 for issue in log_issues if issue.severity == LOG_SEVERITY_ERROR),
             "log_warnings": sum(1 for issue in log_issues if issue.severity == LOG_SEVERITY_WARN),
             "log_issues": len(log_issues),
@@ -429,7 +451,11 @@ def render_markdown_report(data: dict[str, Any]) -> str:
         if sort.get("messages"):
             lines.append("")
     else:
-        lines.append("硬约束（`require` / `loadModAfter` / `loadModBefore` / `manual_overrides`）优先于分层权重；未命中任何层的 MOD 使用默认层。")
+        lines.append(
+            "硬前置 `require` 缺失/未启用会阻断；`loadModAfter` / `loadModBefore`、"
+            "`manual_overrides.force_after` / `force_before` 与 `optional_*` 是条件顺序约束，"
+            "仅当声明方与目标均启用时生效。分层权重用于其余排序；未命中任何层的 MOD 使用默认层。"
+        )
         lines.append("")
     if data.get("load_order"):
         lines += [
@@ -456,6 +482,17 @@ def render_markdown_report(data: dict[str, Any]) -> str:
         lines.append("")
     else:
         lines.extend(["当前没有可列出加载顺序的已启用 MOD。", ""])
+
+    skipped_optional = list(data.get("rules", {}).get("skipped_optional_rules", []))
+    if skipped_optional:
+        lines.append(
+            f"> 已跳过 {len(skipped_optional)} 条未安装/未启用可选 MOD 的约束"
+            "（仅 INFO，不阻断排序与导出）："
+        )
+        lines.append("")
+        for message in skipped_optional:
+            lines.append(f"- {message}")
+        lines.append("")
 
     lines += ["## 服务端配置片段", ""]
     config = data.get("server_config", {})

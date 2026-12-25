@@ -7,7 +7,7 @@
 场景：
 
 * ``valid``  ：硬约束可满足的完整排序演示，包含跨来源依赖、反向层约束与纯翻译文件重叠；
-* ``issues`` ：循环依赖、缺少前置、缺失顺序目标、互斥、高风险覆盖、地图重叠、重复 ID
+* ``issues`` ：循环依赖、缺少硬前置、缺失可选顺序目标（仅 INFO）、互斥、高风险覆盖、地图重叠、重复 ID
   （两个重复副本还提供内容不同的同路径文件，用于验证“覆盖胜负/排名不确定”提示）；
 * ``b42``    ：common / 42 / 42.13 / 42.25 多层目录、旧结构回退与未来版本层。
 """
@@ -255,7 +255,7 @@ def _build_issues(base: Path) -> None:
         "HUD Rebalance Fix",
         {"media/lua/shared/StrayHUD.lua": "StrayHUD = true\n"},
         after=["NotInstalled"],
-        description="loadModAfter references a missing hard-order target.",
+        description="loadModAfter references a missing optional-order target (INFO only).",
     )
     _write_mod(
         _local_mod(base, "ConflictCoreA"),

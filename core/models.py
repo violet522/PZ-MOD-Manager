@@ -109,6 +109,150 @@ def _append_unique(target: list[Any], values: Iterable[Any]) -> None:
             target.append(item)
 
 
+def _merge_order_map(target: dict[str, list[str]], extra: dict[str, list[str]]) -> None:
+    for owner, targets in extra.items():
+        _append_unique(target.setdefault(owner, []), targets)
+
+
+def _normalize_optional_targets(value: Any, field_name: str) -> list[str]:
+    if isinstance(value, str):
+        items: list[Any] = [value]
+    elif isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        raise RuleError(f"{field_name} 必须是模组 ID 或 ID 数组")
+    cleaned: list[str] = []
+    for item in items:
+        if not isinstance(item, str) or not item.strip():
+            raise RuleError(f"{field_name} 包含无效目标")
+        cleaned.append(item.strip())
+    if not cleaned:
+        raise RuleError(f"{field_name} 不能为空")
+    return cleaned
+
+
+def _collect_optional_order_rules(
+    root: dict[str, Any], overrides_data: dict[str, Any]
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """收集条件顺序约束（after_if_present / optional_* / optional_constraints）。
+
+    兼容多种写法：
+    - 顶层或 manual_overrides 下 ``optional_after`` / ``after_if_present`` /
+      ``optional_before`` / ``before_if_present``（对象映射或成对数组）；
+    - 顶层 ``optional`` 对象：含 after/before 键的束，或直接 ``{声明方: [目标...]}``
+      （视为可选 after）；
+    - ``optional_constraints`` / ``optional_rules`` 数组：每项可写
+      ``{"mod_id"/"owner": "声明方", "after"/"after_if_present": [...], "before": [...]}``，
+      或无 owner 的 ``{"after": {声明方: [目标...]}, "before": {...}}``。
+    - 旧 ``manual_overrides.force_after`` / ``force_before`` 保留原字段，由
+      constraints 层按条件顺序语义解析（不在本函数返回中重复）。
+    """
+    after: dict[str, list[str]] = {}
+    before: dict[str, list[str]] = {}
+
+    def add_map(relation: str, raw: Any, field_name: str) -> None:
+        normalized = _normalize_ordering_override(raw, field_name)
+        _merge_order_map(after if relation == "after" else before, normalized)
+
+    def add_owner_targets(owner: Any, value: Any, relation: str, field_name: str) -> None:
+        if not isinstance(owner, str) or not owner.strip():
+            raise RuleError(f"{field_name} 的声明方必须是非空模组 ID")
+        targets = _normalize_optional_targets(value, field_name)
+        _merge_order_map(
+            after if relation == "after" else before,
+            {owner.strip(): targets},
+        )
+
+    aliases = (
+        ("optional_after", "after"),
+        ("after_if_present", "after"),
+        ("optional_before", "before"),
+        ("before_if_present", "before"),
+    )
+    for container, prefix in ((overrides_data, "manual_overrides."), (root, "")):
+        for key, relation in aliases:
+            if key in container and container[key] not in (None, {}, []):
+                add_map(relation, container[key], prefix + key)
+
+    raw_optional = root.get("optional")
+    if raw_optional is not None:
+        if not isinstance(raw_optional, dict):
+            raise RuleError("optional 必须是 JSON 对象")
+        bundle_keys = [key for key, _relation in aliases if key in raw_optional]
+        if bundle_keys:
+            for key, relation in aliases:
+                if key in raw_optional and raw_optional[key] not in (None, {}, []):
+                    add_map(relation, raw_optional[key], f"optional.{key}")
+        else:
+            # 直接 {声明方: 目标...}：视为可选 after（若目标是对象则报错）。
+            add_map("after", raw_optional, "optional")
+
+    for key in ("optional_constraints", "optional_rules"):
+        raw = root.get(key)
+        if raw is None:
+            continue
+        field_name = key
+        if isinstance(raw, dict):
+            if any(
+                sub in raw
+                for sub in ("after", "after_if_present", "before", "before_if_present")
+            ):
+                for sub, relation in (
+                    ("after", "after"),
+                    ("after_if_present", "after"),
+                    ("before", "before"),
+                    ("before_if_present", "before"),
+                ):
+                    if sub in raw and raw[sub] not in (None, {}, []):
+                        add_map(relation, raw[sub], f"{field_name}.{sub}")
+            else:
+                add_map("after", raw, field_name)
+            continue
+        if not isinstance(raw, (list, tuple)):
+            raise RuleError(f"{field_name} 必须是数组或对象")
+        for index, item in enumerate(raw):
+            item_field = f"{field_name}[{index}]"
+            if not isinstance(item, dict):
+                raise RuleError(f"{item_field} 必须是 JSON 对象")
+            owner = item.get("mod_id", item.get("owner"))
+            if owner is None:
+                handled = False
+                for sub, relation in (
+                    ("after", "after"),
+                    ("after_if_present", "after"),
+                    ("before", "before"),
+                    ("before_if_present", "before"),
+                ):
+                    if sub in item and item[sub] not in (None, {}, []):
+                        add_map(relation, item[sub], f"{item_field}.{sub}")
+                        handled = True
+                if not handled:
+                    raise RuleError(
+                        f"{item_field} 缺少 mod_id/owner 或 after/before 映射"
+                    )
+                continue
+            handled = False
+            for sub, relation in (
+                ("after", "after"),
+                ("after_if_present", "after"),
+                ("before", "before"),
+                ("before_if_present", "before"),
+            ):
+                if sub in item and item[sub] is not None:
+                    add_owner_targets(owner, item[sub], relation, f"{item_field}.{sub}")
+                    handled = True
+            if "relation" in item and ("targets" in item or "target" in item):
+                relation = str(item.get("relation", "")).strip().casefold()
+                if relation not in ("after", "before"):
+                    raise RuleError(f"{item_field}.relation 只能是 after 或 before")
+                value = item.get("targets", item.get("target"))
+                add_owner_targets(owner, value, relation, f"{item_field}.target")
+                handled = True
+            if not handled:
+                raise RuleError(f"{item_field} 缺少 after/before 目标")
+    return after, before
+
+
 @dataclass
 class LayerRule:
     id: str
@@ -155,7 +299,11 @@ class ConsolePattern:
 
 @dataclass
 class ManualOverrides:
-    """手动覆盖。所有条目都是硬约束，优先于 layers.priority。"""
+    """手动覆盖。
+
+    ``force_layer`` 是硬覆盖；``force_after`` / ``force_before`` 是条件顺序约束：
+    仅当声明方与目标模组都已启用时生效（缺失/未启用目标只记录 INFO 跳过）。
+    """
 
     force_layer: dict[str, str] = field(default_factory=dict)
     force_after: dict[str, list[str]] = field(default_factory=dict)
@@ -181,6 +329,9 @@ class RulesConfig:
     conflict_detection: ConflictDetectionRules
     console_error_patterns: list[ConsolePattern]
     manual_overrides: ManualOverrides = field(default_factory=ManualOverrides)
+    # 可选/条件顺序约束（after_if_present / optional）：仅双方均已启用时加入排序边。
+    optional_after: dict[str, list[str]] = field(default_factory=dict)
+    optional_before: dict[str, list[str]] = field(default_factory=dict)
     source_path: str = ""
 
     @property
@@ -201,6 +352,8 @@ class RulesConfig:
                 pattern.to_dict() for pattern in self.console_error_patterns
             ],
             "manual_overrides": self.manual_overrides.to_dict(),
+            "optional_after": copy.deepcopy(self.optional_after),
+            "optional_before": copy.deepcopy(self.optional_before),
         }
 
     def clone(self) -> "RulesConfig":
@@ -331,6 +484,7 @@ def parse_rules(data: Any, source_path: str = "") -> RulesConfig:
             overrides_data.get("force_before", {}), "manual_overrides.force_before"
         ),
     )
+    optional_after, optional_before = _collect_optional_order_rules(root, overrides_data)
 
     return RulesConfig(
         version=str(root.get("version", "1.0")),
@@ -340,6 +494,8 @@ def parse_rules(data: Any, source_path: str = "") -> RulesConfig:
         conflict_detection=detection,
         console_error_patterns=patterns,
         manual_overrides=overrides,
+        optional_after=optional_after,
+        optional_before=optional_before,
         source_path=source_path,
     )
 
@@ -481,6 +637,7 @@ ISSUE_MISSING_REQUIRE = "MISSING_REQUIRE"
 ISSUE_DISABLED_REQUIRE = "DISABLED_REQUIRE"
 ISSUE_MISSING_ORDER_TARGET = "MISSING_ORDER_TARGET"
 ISSUE_MISSING_OVERRIDE_TARGET = "MISSING_OVERRIDE_TARGET"
+ISSUE_SKIPPED_OPTIONAL_RULE = "SKIPPED_OPTIONAL_RULE"
 ISSUE_INVALID_OVERRIDE_LAYER = "INVALID_OVERRIDE_LAYER"
 ISSUE_CYCLE = "CIRCULAR_DEPENDENCY"
 ISSUE_INCOMPATIBLE = "INCOMPATIBLE_MODS"
@@ -596,6 +753,19 @@ class CheckResult:
         """与 ``error_count`` 同义，名称强调“未忽略”。"""
         return self.error_count
 
+    @property
+    def skipped_optional_rules(self) -> list[str]:
+        """未安装/未启用可选 MOD 而被跳过的条件顺序约束（仅 INFO 诊断）。"""
+        return [
+            issue.message
+            for issue in self.active_issues
+            if issue.code == ISSUE_SKIPPED_OPTIONAL_RULE
+        ]
+
+    @property
+    def skipped_optional_count(self) -> int:
+        return len(self.skipped_optional_rules)
+
     def sorted_issues(self) -> list[ConflictIssue]:
         return sorted(
             self.issues,
@@ -618,6 +788,7 @@ class CheckResult:
             "ignored_errors": self.ignored_error_count,
             "ignored_warnings": self.ignored_warning_count,
             "ignored_infos": self.ignored_info_count,
+            "skipped_optional_rules": self.skipped_optional_rules,
             "issues": [issue.to_dict() for issue in self.issues],
         }
 
@@ -635,6 +806,12 @@ class SortResult:
     priority_by_mod: dict[str, int] = field(default_factory=dict)
     reasons: dict[str, str] = field(default_factory=dict)
     locked_ids: list[str] = field(default_factory=list)
+    # 未安装/未启用可选 MOD 导致跳过的条件顺序约束（仅 INFO，不阻断）。
+    skipped_optional_rules: list[str] = field(default_factory=list)
+
+    @property
+    def skipped_optional_count(self) -> int:
+        return len(self.skipped_optional_rules)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -647,6 +824,7 @@ class SortResult:
             "priority_by_mod": dict(self.priority_by_mod),
             "reasons": dict(self.reasons),
             "locked_ids": list(self.locked_ids),
+            "skipped_optional_rules": list(self.skipped_optional_rules),
         }
 
 

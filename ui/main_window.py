@@ -546,6 +546,14 @@ class MainWindow(QMainWindow):
             return self._workshop_source, self._workshop_detail
         return "手动指定", ""
 
+    @staticmethod
+    def _optional_skip_hint(sort_result: Any) -> str:
+        """条件顺序约束因可选 MOD 未安装/未启用被跳过时的温和提示。"""
+        skipped = list(getattr(sort_result, "skipped_optional_rules", []) or [])
+        if not skipped:
+            return ""
+        return f"已跳过 {len(skipped)} 条未安装/未启用可选 MOD 的约束。"
+
     def _show_error(self, title: str, message: str) -> None:
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Warning)
@@ -1020,6 +1028,9 @@ class MainWindow(QMainWindow):
         status = f"扫描完成：发现 {count} 个 MOD，共 {sum(len(mod.files) for mod in scan_result.mods)} 个待检文件。"
         if scan_warnings:
             status += f" 有 {len(scan_warnings)} 条路径提示（悬停查看）。"
+        optional_skip_hint = self._optional_skip_hint(result.analysis.sort_result)
+        if optional_skip_hint:
+            status += " " + optional_skip_hint
         source_label = ""
         source_detail = ""
         if scan_result.workshop_path:
@@ -1037,6 +1048,12 @@ class MainWindow(QMainWindow):
             tooltip_lines.append(f"工坊来源：{source_label}")
             if source_detail:
                 tooltip_lines.append(source_detail)
+        skipped_optional = list(result.analysis.sort_result.skipped_optional_rules)
+        if skipped_optional:
+            tooltip_lines.append(
+                f"已跳过 {len(skipped_optional)} 条可选顺序约束："
+            )
+            tooltip_lines.extend(skipped_optional)
         if tooltip_lines:
             self.status_label.setToolTip("\n".join(tooltip_lines))
         if count == 0:
@@ -1226,22 +1243,34 @@ class MainWindow(QMainWindow):
         blockers = server_export_blockers(
             result.sort_result, result.check_result, result.config_text
         )
+        optional_skip_hint = self._optional_skip_hint(result.sort_result)
+        skip_suffix = f" {optional_skip_hint}" if optional_skip_hint else ""
         if result.sort_result.ok:
             if blockers:
                 self._set_status(
                     "硬约束已满足，但导出仍被锁定：" + "；".join(blockers[:2])
-                    + ("…" if len(blockers) > 2 else ""),
+                    + ("…" if len(blockers) > 2 else "")
+                    + skip_suffix,
                     "info",
                 )
             elif result.sort_result.strategy == "manual":
-                self._set_status("手动顺序通过全部硬约束；可以继续拖拽、或点击“智能排序”按分层权重重排。", "ok")
+                self._set_status(
+                    "手动顺序通过全部硬约束；可以继续拖拽、或点击“智能排序”按分层权重重排。"
+                    + skip_suffix,
+                    "ok",
+                )
             else:
-                self._set_status("智能排序完成：全部硬约束满足，服务端配置片段已更新。", "ok")
+                self._set_status(
+                    "智能排序完成：全部硬约束满足，服务端配置片段已更新。"
+                    + skip_suffix,
+                    "ok",
+                )
         else:
             self._set_status(
                 "硬约束尚未满足：" + (result.sort_result.messages[0] if result.sort_result.messages else "存在排序冲突")
                 + (" 等" if len(result.sort_result.messages) > 1 else "")
-                + "。导出已锁定，详见“冲突诊断”。",
+                + "。导出已锁定，详见“冲突诊断”。"
+                + skip_suffix,
                 "error",
             )
         notice = self._pending_order_notice
@@ -1251,6 +1280,15 @@ class MainWindow(QMainWindow):
         if notice:
             tone = "error" if not result.sort_result.ok else ("info" if notice_missing else "ok")
             self._set_status(notice + " " + self.status_label.text(), tone)
+        if optional_skip_hint:
+            # 状态栏只显示数量；悬停查看逐条跳过原因（也以 INFO 显示在冲突诊断中）。
+            skipped_details = list(result.sort_result.skipped_optional_rules)
+            self.status_label.setToolTip(
+                self.status_label.text()
+                + "\n"
+                + f"已跳过 {len(skipped_details)} 条可选顺序约束：\n"
+                + "\n".join(skipped_details)
+            )
         self._schedule_auto_state_save()
 
     def _on_analysis_failed(self, job_id: str, error_type: str, message: str) -> None:

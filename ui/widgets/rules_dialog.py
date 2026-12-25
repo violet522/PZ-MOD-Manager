@@ -52,7 +52,8 @@ class RulesDialog(QDialog):
         title = QLabel("规则与硬约束")
         title.setObjectName("dialogTitle")
         subtitle = QLabel(
-            "require、loadModAfter、loadModBefore 与 manual_overrides 始终优先于 layers.priority。"
+            "require 是硬前置；loadModAfter / loadModBefore 与 force_after / force_before 是"
+            "条件顺序约束，仅双方均启用时生效。"
             "这里的改动先进入内存，只有显式保存 rules.json 才会写盘。"
         )
         subtitle.setObjectName("dialogSubtitle")
@@ -65,7 +66,9 @@ class RulesDialog(QDialog):
         precedence_layout = QVBoxLayout(precedence)
         precedence_layout.setContentsMargins(12, 9, 12, 9)
         precedence_text = QLabel(
-            "硬约束链：require  →  loadModAfter / loadModBefore  →  manual_overrides  →  分层 priority\n"
+            "约束优先级：require（硬前置，缺失/未启用阻断）→ 条件顺序（loadModAfter / loadModBefore、"
+            "force_after / force_before、optional_*；缺失/未启用一方时仅跳过记 INFO）→ "
+            "force_layer（硬覆盖）→ 分层 priority\n"
             "分层分类同时参考关键词与路径特征；纯翻译目录仍由 ignore_path_substrings 排除，不参与文件覆盖检查。"
         )
         precedence_text.setObjectName("dialogNoticeText")
@@ -129,7 +132,7 @@ class RulesDialog(QDialog):
             self.layer_table.setRowHeight(row, 43)
         root.addWidget(self.layer_table)
 
-        section_overrides = QLabel("手动覆盖 · 全部按硬约束处理")
+        section_overrides = QLabel("手动覆盖 · force_layer 为硬约束；顺序覆盖按条件约束")
         section_overrides.setObjectName("dialogSectionTitle")
         root.addWidget(section_overrides)
 
@@ -149,14 +152,16 @@ class RulesDialog(QDialog):
                 "force_after",
                 "强制在后",
                 "对象：{\"模组ID\": [\"必须先加载的模组ID\", ...]}。例：{\"ChineseAlt\": [\"MechanicsTweaks\"]}。\n"
-                "键名不区分大小写；目标不存在、未启用或形成环都会使排序无效并阻止 Mods= 导出。",
+                "键名不区分大小写；目标不存在或未启用时仅跳过并记 INFO，不阻断导出；"
+                "双方均启用后若形成环仍会使排序无效。",
                 overrides.force_after,
             ),
             (
                 "force_before",
                 "强制在前",
                 "对象：{\"模组ID\": [\"必须后加载的模组ID\", ...]}。例：{\"CoreFramework\": [\"WeaponPack\"]}。\n"
-                "force_after / force_before 也接受成对数组写法：[[\"模组A\", \"模组B\"], ...]。",
+                "目标不存在或未启用时仅跳过并记 INFO；force_after / force_before 也接受成对数组写法："
+                "[[\"模组A\", \"模组B\"], ...]。",
                 overrides.force_before,
             ),
         ]

@@ -427,7 +427,18 @@ class MainWindowWorkflowTests(GuiFixture):
         self.assertFalse(window.export_drawer.save_server_button.isEnabled())
         codes = {issue.code for issue in window._analysis.check_result.issues}
         self.assertIn("DISABLED_REQUIRE", codes)
-        self.assertIn("MISSING_ORDER_TARGET", codes)
+        self.assertIn("SKIPPED_OPTIONAL_RULE", codes)
+        self.assertNotIn("MISSING_ORDER_TARGET", codes)
+        self.assertIn("已跳过", window.status_label.text())
+        self.assertIn("可选 MOD 的约束", window.status_label.text())
+        self.assertTrue(
+            all(
+                issue.severity == "INFO"
+                for issue in window._analysis.check_result.issues
+                if issue.code == "SKIPPED_OPTIONAL_RULE"
+            )
+        )
+        self.assertTrue(window._analysis.sort_result.skipped_optional_rules)
         self.assertEqual(window._selected_uid, core.uid)
         self.assertEqual(window.mod_model.mod_by_uid(window._selected_uid).mod_id, "CoreFramework")
         self.assertIn("导出已锁定", window.status_label.text())
@@ -444,6 +455,59 @@ class MainWindowWorkflowTests(GuiFixture):
         self.assertEqual(window.detail_panel.scroll.verticalScrollBar().value(), 0)
         self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
         window.close()
+
+    def test_missing_optional_order_target_keeps_export_available_and_shows_gentle_hint(self) -> None:
+        source = self.sample / "valid"
+        base = self.tmp / "optional_gui_case" / "valid"
+        shutil.copytree(source, base)
+        info_path = base / "local" / "mods" / "MechanicsTweaks" / "mod.info"
+        info_path.write_text(
+            info_path.read_text(encoding="utf-8") + "\nloadModAfter=OptionalPatch\n",
+            encoding="utf-8",
+        )
+        window = MainWindow(
+            initial_paths={
+                "workshop": str(base / "workshop" / "108600"),
+                "local": str(base / "local" / "mods"),
+                "target_version": "42.13.1",
+                "log_path": "",
+            },
+            auto_state=False,
+        )
+        window._ui_errors = []  # type: ignore[attr-defined]
+        window._show_error = lambda title, message: window._ui_errors.append((title, message))  # type: ignore[attr-defined]
+        try:
+            window.show()
+            self.assertTrue(
+                _wait_until(
+                    self.app,
+                    lambda: window._bootstrap_ready and not window._bootstrap_job,
+                    6.0,
+                )
+            )
+            self.scan_window(window)
+            self.assertTrue(window._analysis.sort_result.ok)
+            self.assertTrue(window.export_drawer.is_available())
+            self.assertEqual(window._analysis.check_result.error_count, 0)
+            self.assertEqual(len(window._analysis.sort_result.skipped_optional_rules), 1)
+            self.assertIn(
+                "OptionalPatch", window._analysis.sort_result.skipped_optional_rules[0]
+            )
+            self.assertIn("OptionalPatch 未安装", window._analysis.sort_result.skipped_optional_rules[0])
+            self.assertIn("已跳过 1 条未安装/未启用可选 MOD 的约束", window.status_label.text())
+            self.assertIn("扫描完成", window.status_label.text())
+            self.assertNotIn("导出已锁定", window.status_label.text())
+            # 智能排序完成提示同样追加跳过数量，不弹窗。
+            window._on_smart_sort_requested()
+            self.wait_analysis(window)
+            self.assertTrue(window._analysis.sort_result.ok)
+            self.assertIn("智能排序完成", window.status_label.text())
+            self.assertIn("已跳过 1 条未安装/未启用可选 MOD 的约束", window.status_label.text())
+            self.assertIn("OptionalPatch", window.status_label.toolTip())
+            self.assertTrue(window.export_drawer.is_available())
+            self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
+        finally:
+            window.close()
 
     def test_manual_drag_validation_locking_and_smart_sort(self) -> None:
         window = self.make_window("valid")
@@ -760,7 +824,8 @@ class MainWindowWorkflowTests(GuiFixture):
         self.assertEqual(payload["schema"], "pz-mod-manager-report/1")
         self.assertTrue(payload["summary"]["sort_ok"])
         self.assertEqual(payload["summary"]["mods_total"], 6)
-        self.assertEqual(payload["rules"]["precedence"][0], "require")
+        self.assertTrue(payload["rules"]["precedence"][0].startswith("require"))
+        self.assertEqual(payload["summary"]["skipped_optional_rules"], 0)
 
         # 在内存中改规则，再显式保存副本；原 rules.json 不应被自动改掉。
         window._rules.layers[0].priority = 7
@@ -1305,7 +1370,7 @@ class OrderSnapshotAndVersionUiTests(GuiFixture):
         self.assertEqual(window._ignored_keys, ["demo-ignored-key"])
         self.assertEqual(window._analysis.ignored_keys, ["demo-ignored-key"])
         self.assertIn("已载入状态快照：启用 5、禁用 1、锁定 2", window.status_label.text())
-        self.assertNotIn("已跳过", window.status_label.text())
+        self.assertNotIn("已移除或不可用", window.status_label.text())
         self.assertNotIn("新 MOD", window.status_label.text())
         self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
         self.assertTrue(window.source_bar.save_order_button.isEnabled())
@@ -1416,7 +1481,7 @@ class OrderSnapshotAndVersionUiTests(GuiFixture):
         self.assertFalse(model.is_enabled(by_id["ChineseAlt"].uid))
         self.assertIn("已载入状态快照：启用 4、禁用 2、锁定 0", window.status_label.text())
         self.assertNotIn("新 MOD", window.status_label.text())
-        self.assertNotIn("已跳过", window.status_label.text())
+        self.assertNotIn("已移除或不可用", window.status_label.text())
         self.assertEqual(window._ui_errors, [])  # type: ignore[attr-defined]
         window.close()
 

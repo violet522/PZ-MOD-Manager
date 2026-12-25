@@ -293,7 +293,7 @@ class ExportDrawer(QFrame):
         safety_layout.addWidget(safety_title)
         safety_layout.addWidget(safety_text)
         layout.addWidget(safety)
-        footer = QLabel("PZ Mod Manager 1.7.1  ·  PySide6")
+        footer = QLabel("PZ Mod Manager 1.8.0  ·  PySide6")
         footer.setObjectName("drawerFooter")
         footer.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(footer)

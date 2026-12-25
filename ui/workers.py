@@ -86,6 +86,14 @@ class AnalysisResult:
         """单机纯 ID 清单与服务端片段共用 order_export_blockers 口径。"""
         return not order_export_blockers(self.sort_result, self.check_result)
 
+    @property
+    def skipped_optional_rules(self) -> list[str]:
+        return list(self.sort_result.skipped_optional_rules)
+
+    @property
+    def skipped_optional_count(self) -> int:
+        return len(self.sort_result.skipped_optional_rules)
+
 
 @dataclass
 class ScanAnalysis:

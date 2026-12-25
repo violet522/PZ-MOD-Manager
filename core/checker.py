@@ -14,9 +14,9 @@ from .models import (
     ISSUE_INVALID_MOD,
     ISSUE_INVALID_OVERRIDE_LAYER,
     ISSUE_MAP_OVERLAP,
-    ISSUE_MISSING_ORDER_TARGET,
     ISSUE_MISSING_OVERRIDE_TARGET,
     ISSUE_MISSING_REQUIRE,
+    ISSUE_SKIPPED_OPTIONAL_RULE,
     SEVERITY_ERROR,
     SEVERITY_INFO,
     SEVERITY_WARNING,
@@ -25,6 +25,7 @@ from .models import (
     ModInfo,
     RulesConfig,
 )
+from .constraints import resolve_conditional_order_constraints
 from .scanner import is_conflict_candidate, is_high_risk_path
 
 
@@ -320,32 +321,39 @@ def check_mods(
                     )
                 )
 
-        for field_name, label, values in (
-            ("after", "loadModAfter", mod.load_mod_after),
-            ("before", "loadModBefore", mod.load_mod_before),
-        ):
-            for raw_target in values:
-                state, target = target_state(raw_target)
-                if state == "enabled":
-                    continue
-                key = f"order:{field_name}:{mod.uid}:{raw_target.casefold()}"
-                condition = "之后" if field_name == "after" else "之前"
-                suffix = "已安装但未启用" if state == "disabled" else "不存在"
-                issues.append(
-                    ConflictIssue(
-                        code=ISSUE_MISSING_ORDER_TARGET,
-                        severity=SEVERITY_ERROR,
-                        title="加载顺序硬约束缺失目标",
-                        message=(
-                            f"{mod.mod_id} 通过 {label} 要求在 {raw_target} {condition}加载，"
-                            f"但目标{suffix}。"
-                        ),
-                        group_key=key,
-                        mod_ids=[mod.mod_id, raw_target],
-                        mod_uids=[mod.uid] + ([target.uid] if target else []),
-                        details=f"声明位置：{mod.mod_root}（{label} 是硬约束）",
-                    )
-                )
+    # ------------------------------------------------------------------ 条件/可选顺序约束（仅 INFO 跳过）
+    # loadModAfter / loadModBefore / manual_overrides.force_after / force_before /
+    # optional_after / optional_before：仅双方均已启用时生效（由 sorter 加入边）；
+    # 任一方未安装或未启用时只生成 INFO 诊断，不报 ERROR、不阻断导出。
+    order_resolution = resolve_conditional_order_constraints(
+        enabled_by_id, installed_by_id, rules
+    )
+    for skipped_rule in order_resolution.skipped:
+        owner_enabled = enabled_by_id.get(skipped_rule.owner.casefold())
+        target_enabled = enabled_by_id.get(skipped_rule.target.casefold())
+        uids: list[str] = []
+        if owner_enabled is not None:
+            uids.append(owner_enabled.uid)
+        if target_enabled is not None and target_enabled.uid not in uids:
+            uids.append(target_enabled.uid)
+        mod_ids = [skipped_rule.owner]
+        if skipped_rule.target != skipped_rule.owner:
+            mod_ids.append(skipped_rule.target)
+        issues.append(
+            ConflictIssue(
+                code=ISSUE_SKIPPED_OPTIONAL_RULE,
+                severity=SEVERITY_INFO,
+                title="已跳过可选顺序约束",
+                message=skipped_rule.message,
+                group_key=f"optional-skip:{skipped_rule.group_key}",
+                mod_ids=mod_ids,
+                mod_uids=uids,
+                details=(
+                    "该约束仅涉及可选的加载顺序关系；相关 MOD 未安装或未启用时"
+                    "不生效，也不会阻断智能排序与导出。"
+                ),
+            )
+        )
 
     # ------------------------------------------------------------------ 手动覆盖
     overrides = rules.manual_overrides
@@ -384,54 +392,6 @@ def check_mods(
                     mod_uids=[installed.uid] if installed else [],
                 )
             )
-
-    for field_name, values_by_owner in (
-        ("force_after", overrides.force_after),
-        ("force_before", overrides.force_before),
-    ):
-        for raw_owner, raw_targets in values_by_owner.items():
-            owner_folded = str(raw_owner).casefold()
-            owner = enabled_by_id.get(owner_folded)
-            if owner is None:
-                installed = installed_by_id.get(owner_folded)
-                suffix = "已安装但未启用" if installed else "不存在"
-                issues.append(
-                    ConflictIssue(
-                        code=ISSUE_MISSING_OVERRIDE_TARGET,
-                        severity=SEVERITY_ERROR,
-                        title="手动顺序覆盖目标未启用",
-                        message=(
-                            f"manual_overrides.{field_name} 指向的 {raw_owner} {suffix}。"
-                        ),
-                        group_key=f"override-owner:{field_name}:{owner_folded}",
-                        mod_ids=[str(raw_owner)],
-                        mod_uids=[installed.uid] if installed else [],
-                    )
-                )
-                continue
-            targets = [raw_targets] if isinstance(raw_targets, str) else list(raw_targets)
-            for raw_target in targets:
-                target_folded = str(raw_target).casefold()
-                if target_folded in enabled_by_id:
-                    continue
-                installed = installed_by_id.get(target_folded)
-                suffix = "已安装但未启用" if installed else "不存在"
-                issues.append(
-                    ConflictIssue(
-                        code=ISSUE_MISSING_OVERRIDE_TARGET,
-                        severity=SEVERITY_ERROR,
-                        title="手动顺序硬约束缺失目标",
-                        message=(
-                            f"manual_overrides.{field_name}[{raw_owner}] 的目标 "
-                            f"{raw_target} {suffix}。"
-                        ),
-                        group_key=(
-                            f"override-target:{field_name}:{owner_folded}:{target_folded}"
-                        ),
-                        mod_ids=[owner.mod_id, str(raw_target)],
-                        mod_uids=[owner.uid] + ([installed.uid] if installed else []),
-                    )
-                )
 
     # ------------------------------------------------------------------ 显式互斥
     incompatible_pairs: dict[tuple[str, str], dict[str, object]] = {}

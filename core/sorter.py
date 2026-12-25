@@ -2,12 +2,16 @@
 
 优先级从高到低：
 
-1. ``require`` / ``loadModAfter`` / ``loadModBefore``；
-2. ``manual_overrides`` 的 force_layer / force_after / force_before；
+1. ``require``（硬前置）；
+2. 条件顺序约束：``loadModAfter`` / ``loadModBefore``、
+   ``manual_overrides.force_after`` / ``force_before`` 与
+   ``optional_after`` / ``optional_before`` / ``after_if_present``；
 3. ``layers[].priority`` 数值越小越早；
 4. 同层时按名称、ID 的稳定字典序。
 
-以上 1、2 都是硬约束：只要缺少目标、目标未启用或形成环，``SortResult.ok`` 就为 False。
+``require`` 缺失/未启用与已启用约束形成的环会使 ``SortResult.ok`` 为 False。
+顺序类约束默认是**条件**的：声明方与目标都启用时才加入拓扑边；任一方未安装/未启用
+则跳过并记入 ``SortResult.skipped_optional_rules``（仅 INFO，不阻断）。
 界面拖拽后的手动顺序通过 ``validate_manual_order`` 独立检查硬约束；锁定位置则用于
 “智能排序”时保持指定行不动。核心函数是同步纯计算，必须由后台 Worker 调用。
 """
@@ -20,6 +24,7 @@ from dataclasses import dataclass, field
 from typing import Iterable, Sequence
 
 from .models import ModInfo, RulesConfig, SortResult
+from .constraints import resolve_conditional_order_constraints
 
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9]+|[\u3400-\u9fff]+")
@@ -161,6 +166,7 @@ class _Context:
     reasons: dict[str, str] = field(default_factory=dict)
     cycles: list[list[str]] = field(default_factory=list)
     nodes: list[str] = field(default_factory=list)
+    skipped_optional_rules: list[str] = field(default_factory=list)
 
     def add_problem(self, message: str) -> None:
         if message not in self.problems:
@@ -329,7 +335,7 @@ def _prepare(
         ctx.priority_by_mod[mod.mod_id] = layer_map[layer_id].priority
         ctx.reasons[mod.mod_id] = reason
 
-    def resolve_target(raw_target: str, owner: ModInfo, label: str) -> ModInfo | None:
+    def resolve_hard_target(raw_target: str, owner: ModInfo, label: str) -> ModInfo | None:
         folded = raw_target.casefold()
         target = by_id.get(folded)
         if target is not None:
@@ -345,42 +351,19 @@ def _prepare(
 
     for mod in selected:
         for raw_target in mod.require:
-            target = resolve_target(raw_target, mod, "require")
+            target = resolve_hard_target(raw_target, mod, "require")
             if target is not None:
                 ctx.add_edge(target.mod_id, mod.mod_id, "require")
-        for raw_target in mod.load_mod_after:
-            target = resolve_target(raw_target, mod, "loadModAfter")
-            if target is not None:
-                ctx.add_edge(target.mod_id, mod.mod_id, "loadModAfter")
-        for raw_target in mod.load_mod_before:
-            target = resolve_target(raw_target, mod, "loadModBefore")
-            if target is not None:
-                ctx.add_edge(mod.mod_id, target.mod_id, "loadModBefore")
 
-    for field_name, relation in (("force_after", "after"), ("force_before", "before")):
-        mapping = getattr(rules.manual_overrides, field_name)
-        label = f"manual_overrides.{field_name}"
-        for raw_mod_id, raw_targets in mapping.items():
-            owner = by_id.get(str(raw_mod_id).casefold())
-            if owner is None:
-                installed = installed_by_id.get(str(raw_mod_id).casefold())
-                suffix = "已安装但未启用" if installed else "不存在"
-                ctx.add_problem(f"{label} 指向的模组 {raw_mod_id} {suffix}")
-                continue
-            targets = [raw_targets] if isinstance(raw_targets, str) else list(raw_targets)
-            for raw_target in targets:
-                target = by_id.get(str(raw_target).casefold())
-                if target is None:
-                    installed = installed_by_id.get(str(raw_target).casefold())
-                    suffix = "已安装但未启用" if installed else "不存在"
-                    ctx.add_problem(
-                        f"{label}[{raw_mod_id}] 目标 {raw_target} {suffix}"
-                    )
-                    continue
-                if relation == "after":
-                    ctx.add_edge(target.mod_id, owner.mod_id, field_name)
-                else:
-                    ctx.add_edge(owner.mod_id, target.mod_id, field_name)
+    # 条件/可选顺序约束：仅双方均已启用时加入边；否则跳过并记录，不进入 problems。
+    order_resolution = resolve_conditional_order_constraints(
+        ctx.by_id, ctx.installed_by_id, rules
+    )
+    for order_edge in order_resolution.edges:
+        ctx.add_edge(order_edge.before.mod_id, order_edge.after.mod_id, order_edge.source)
+    ctx.skipped_optional_rules = [
+        item.message for item in order_resolution.skipped
+    ]
 
     ctx.cycles = _find_cycles(ctx.nodes, ctx.edges)
     for cycle in ctx.cycles:
@@ -409,6 +392,7 @@ def _result_from_context(
         priority_by_mod=dict(ctx.priority_by_mod),
         reasons=dict(ctx.reasons),
         locked_ids=list(locked_ids),
+        skipped_optional_rules=list(ctx.skipped_optional_rules),
     )
 
 
@@ -661,11 +645,12 @@ def sort_mods(
     base_order_uids: Iterable[str] | None = None,
     locked_uids: Iterable[str] | None = None,
 ) -> SortResult:
-    """按硬约束 + 分层权重自动排序。
+    """按硬前置 + 条件顺序约束 + 分层权重自动排序。
 
     ``base_order_uids`` 是当前界面顺序（全部启用行）；被锁定的行在该顺序中的精确下标
-    会被保留。即使缺失依赖或存在环，也会返回可展示的 ``order`` 供预览，但 ``ok=False``，
-    导出层必须据此拒绝写出 Mods= 配置。
+    会被保留。即使缺失硬前置或存在环，也会返回可展示的 ``order`` 供预览，但 ``ok=False``，
+    导出层必须据此拒绝写出 Mods= 配置。未安装/未启用的可选顺序约束只进入
+    ``skipped_optional_rules``，不影响 ``ok``。
     """
     ctx = _prepare(mods, rules, enabled_uids)
     base_ids, locked_ids = _base_and_locked_ids(ctx, base_order_uids, locked_uids)
@@ -696,7 +681,7 @@ def validate_manual_order(
     enabled_uids: Iterable[str],
     order_uids: Sequence[str],
 ) -> SortResult:
-    """验证拖拽后的手动顺序是否满足所有硬约束（不重新按层排序）。"""
+    """验证拖拽后的手动顺序是否满足硬前置与已激活的条件顺序约束（不重新按层排序）。"""
     ctx = _prepare(mods, rules, enabled_uids)
     canonical: list[str] = []
     seen: set[str] = set()

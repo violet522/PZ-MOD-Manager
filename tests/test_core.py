@@ -30,6 +30,7 @@ from core.exporter import (
     load_preset_file,
     render_markdown_report,
     render_server_config,
+    order_export_blockers,
     server_export_blockers,
     server_export_ready,
 )
@@ -51,7 +52,9 @@ from core.models import (
     ISSUE_MISSING_ORDER_TARGET,
     ISSUE_MISSING_OVERRIDE_TARGET,
     ISSUE_MISSING_REQUIRE,
+    ISSUE_SKIPPED_OPTIONAL_RULE,
     SEVERITY_ERROR,
+    SEVERITY_INFO,
     SEVERITY_WARNING,
     ConflictIssue,
     ExportBlockedError,
@@ -199,6 +202,70 @@ class RulesAndParsingTests(FixtureBase):
         self.assertEqual(parsed["incompatible"], ["Rival"])
         self.assertEqual(parsed["authors"], ["Alice", "Bob"])
 
+    def test_optional_ordering_rules_aliases_and_roundtrip(self) -> None:
+        raw = self.rules.to_dict()
+        raw["optional_after"] = {"MainWeapon": ["OptionalAddon"]}
+        raw["manual_overrides"] = {
+            "force_layer": {},
+            "force_after": {},
+            "force_before": {},
+            "after_if_present": {"Owner": ["Target"]},
+            "before_if_present": [["BeforeOwner", "BeforeTarget"]],
+        }
+        raw["optional_constraints"] = [
+            {
+                "mod_id": "OwnerC",
+                "after_if_present": ["TargetC"],
+                "before": ["TargetD"],
+            },
+            {"before": {"OwnerE": ["TargetE"]}},
+            {"owner": "OwnerF", "target": "TargetF", "relation": "before"},
+        ]
+        parsed = parse_rules(raw)
+        self.assertEqual(
+            parsed.optional_after,
+            {
+                "MainWeapon": ["OptionalAddon"],
+                "Owner": ["Target"],
+                "OwnerC": ["TargetC"],
+            },
+        )
+        self.assertEqual(
+            parsed.optional_before,
+            {
+                "BeforeOwner": ["BeforeTarget"],
+                "OwnerC": ["TargetD"],
+                "OwnerE": ["TargetE"],
+                "OwnerF": ["TargetF"],
+            },
+        )
+        # 旧的 force_after/force_before 保持原字段；可选别名不写回 manual_overrides。
+        self.assertEqual(parsed.manual_overrides.force_after, {})
+        self.assertEqual(parsed.manual_overrides.force_before, {})
+        reparsed = parse_rules(parsed.to_dict())
+        self.assertEqual(reparsed.optional_after, parsed.optional_after)
+        self.assertEqual(reparsed.optional_before, parsed.optional_before)
+
+        bundle = self.rules.to_dict()
+        bundle["optional"] = {
+            "after_if_present": {"Alpha": ["Beta"]},
+            "before_if_present": {"Gamma": ["Delta"]},
+        }
+        bundle_parsed = parse_rules(bundle)
+        self.assertEqual(bundle_parsed.optional_after, {"Alpha": ["Beta"]})
+        self.assertEqual(bundle_parsed.optional_before, {"Gamma": ["Delta"]})
+
+        bad = copy.deepcopy(raw)
+        bad["optional_constraints"] = [{"mod_id": "OwnerG", "after": [123]}]
+        with self.assertRaises(Exception):
+            parse_rules(bad)
+        bad_relation = copy.deepcopy(raw)
+        bad_relation["optional_constraints"] = [
+            {"owner": "OwnerH", "target": "TargetH", "relation": "during"}
+        ]
+        with self.assertRaises(Exception):
+            parse_rules(bad_relation)
+
     def test_version_normalization_and_rejection(self) -> None:
         self.assertEqual(normalize_version_text(" v42.13.1 "), "42.13.1")
         self.assertEqual(normalize_version_text("b41.78.16"), "41.78.16")
@@ -292,13 +359,22 @@ class ValidScenarioTests(FixtureBase):
         check = check_mods(scan.mods, self.rules, enabled, order_ids=result.order)
         codes = {issue.code for issue in check.issues}
         self.assertIn(ISSUE_DISABLED_REQUIRE, codes)
-        self.assertIn(ISSUE_MISSING_ORDER_TARGET, codes)
+        self.assertIn(ISSUE_SKIPPED_OPTIONAL_RULE, codes)
+        self.assertNotIn(ISSUE_MISSING_ORDER_TARGET, codes)
+        self.assertTrue(result.skipped_optional_rules)
+        self.assertTrue(
+            all(
+                issue.severity == SEVERITY_INFO
+                for issue in check.issues
+                if issue.code == ISSUE_SKIPPED_OPTIONAL_RULE
+            )
+        )
         self.assertTrue(any("已安装但未启用" in issue.message for issue in check.issues))
         analysis = analysis_core(scan.mods, self.rules, enabled)
         self.assertFalse(analysis.config_available)
         self.assertEqual(analysis.config_text, "")
 
-    def test_missing_targets_are_hard_errors(self) -> None:
+    def test_hard_require_still_errors_while_missing_order_target_is_optional_info(self) -> None:
         scan = self.scan("valid", "42.13.1")
         mods = []
         for mod in scan.mods:
@@ -311,15 +387,26 @@ class ValidScenarioTests(FixtureBase):
         self.assertFalse(result.ok)
         joined = "\n".join(result.messages)
         self.assertIn("MissingReq 不存在", joined)
-        self.assertIn("MissingAfter 不存在", joined)
+        self.assertNotIn("MissingAfter", joined)
+        self.assertTrue(
+            any(
+                "MissingAfter" in message and "可选约束已跳过" in message
+                for message in result.skipped_optional_rules
+            )
+        )
         check = check_mods(mods, self.rules, enabled)
         missing_require = [issue for issue in check.issues if issue.code == ISSUE_MISSING_REQUIRE]
-        missing_order = [issue for issue in check.issues if issue.code == ISSUE_MISSING_ORDER_TARGET]
+        skipped_order = [
+            issue for issue in check.issues if issue.code == ISSUE_SKIPPED_OPTIONAL_RULE
+        ]
         self.assertEqual(len(missing_require), 1)
-        self.assertEqual(len(missing_order), 1)
+        self.assertEqual(len(skipped_order), 1)
         self.assertIn("MissingReq", missing_require[0].message)
-        self.assertIn("MissingAfter", missing_order[0].message)
+        self.assertIn("MissingAfter", skipped_order[0].message)
         self.assertEqual(missing_require[0].severity, SEVERITY_ERROR)
+        self.assertEqual(skipped_order[0].severity, SEVERITY_INFO)
+        self.assertFalse(any(issue.code == ISSUE_MISSING_ORDER_TARGET for issue in check.issues))
+        self.assertEqual(check.error_count, 1)
 
 
 class ManualOverrideAndSortingTests(FixtureBase):
@@ -381,13 +468,20 @@ class ManualOverrideAndSortingTests(FixtureBase):
         self.assertEqual(cycle_issues[0].severity, SEVERITY_ERROR)
         self.assertEqual(set(cycle_issues[0].mod_ids), {"Core", "ContentA"})
 
-    def test_missing_or_invalid_manual_override_blocks(self) -> None:
+    def test_optional_manual_order_skips_while_invalid_force_layer_blocks(self) -> None:
         missing_after = self.rules_with(force_after={"ContentA": ["Ghost"]})
         res = sort_mods(self.mods, missing_after, self.enabled)
-        self.assertFalse(res.ok)
-        self.assertTrue(any("Ghost 不存在" in message for message in res.messages))
+        self.assertTrue(res.ok, res.messages)
+        self.assertEqual(res.messages, [])
+        self.assertTrue(
+            any("Ghost" in message and "可选约束已跳过" in message for message in res.skipped_optional_rules)
+        )
         check = check_mods(self.mods, missing_after, self.enabled)
-        self.assertTrue(any(issue.code == ISSUE_MISSING_OVERRIDE_TARGET for issue in check.issues))
+        self.assertEqual(check.error_count, 0)
+        self.assertFalse(any(issue.code == ISSUE_MISSING_OVERRIDE_TARGET for issue in check.issues))
+        self.assertEqual(
+            len([i for i in check.issues if i.code == ISSUE_SKIPPED_OPTIONAL_RULE]), 1
+        )
 
         unknown_layer = self.rules_with(force_layer={"ContentA": "no_such_layer"})
         res2 = sort_mods(self.mods, unknown_layer, self.enabled)
@@ -396,11 +490,20 @@ class ManualOverrideAndSortingTests(FixtureBase):
         check2 = check_mods(self.mods, unknown_layer, self.enabled)
         self.assertTrue(any(issue.code == ISSUE_INVALID_OVERRIDE_LAYER for issue in check2.issues))
 
-        # 覆盖指向一个已安装但未启用的模组也属于硬约束失败。
+        # 顺序覆盖指向一个已安装但未启用的模组：跳过记 INFO，不阻断。
         disabled_enabled = [mod.uid for mod in self.mods if mod.mod_id != "MechB"]
         res3 = sort_mods(self.mods, self.rules_with(force_after={"ContentA": ["MechB"]}), disabled_enabled)
-        self.assertFalse(res3.ok)
-        self.assertTrue(any("MechB 已安装但未启用" in message for message in res3.messages))
+        self.assertTrue(res3.ok, res3.messages)
+        self.assertTrue(
+            any("MechB 已安装但未启用" in message for message in res3.skipped_optional_rules)
+        )
+        check3 = check_mods(
+            self.mods, self.rules_with(force_after={"ContentA": ["MechB"]}), disabled_enabled
+        )
+        self.assertEqual(check3.error_count, 0)
+        self.assertEqual(
+            len([i for i in check3.issues if i.code == ISSUE_SKIPPED_OPTIONAL_RULE]), 1
+        )
 
     def test_locking_pins_exact_position_and_reports_unsatisfiable_pin(self) -> None:
         mods = [
@@ -551,6 +654,173 @@ class ManualOverrideAndSortingTests(FixtureBase):
         self.assertFalse(missing.ok)
 
 
+class OptionalConstraintSemanticsTests(FixtureBase):
+    def test_optional_order_missing_or_disabled_party_is_info_not_error(self) -> None:
+        main = _fake_mod("MainWeapon", "Weapon Main")
+        main.load_mod_after = ["OptionalAddon"]
+        optional = _fake_mod("OptionalAddon", "Over the River Map Addon")
+
+        # 仅安装主 MOD，可选联动 MOD 不存在：排序通过、无 ERROR、导出可用。
+        result = sort_mods([main], self.rules, [main.uid])
+        self.assertTrue(result.ok, result.messages)
+        self.assertEqual(result.order, ["MainWeapon"])
+        self.assertEqual(len(result.skipped_optional_rules), 1)
+        self.assertIn("loadModAfter", result.skipped_optional_rules[0])
+        self.assertIn("OptionalAddon 未安装", result.skipped_optional_rules[0])
+        self.assertIn("可选约束已跳过", result.skipped_optional_rules[0])
+        check = check_mods([main], self.rules, [main.uid], order_ids=result.order)
+        self.assertEqual(check.error_count, 0)
+        self.assertEqual(check.warning_count, 0)
+        skipped_issues = [
+            issue for issue in check.issues if issue.code == ISSUE_SKIPPED_OPTIONAL_RULE
+        ]
+        self.assertEqual(len(skipped_issues), 1)
+        self.assertEqual(skipped_issues[0].severity, SEVERITY_INFO)
+        self.assertEqual(check.skipped_optional_count, 1)
+        self.assertEqual(check.skipped_optional_rules, result.skipped_optional_rules)
+        analysis = analysis_core([main], self.rules, [main.uid])
+        self.assertTrue(analysis.sort_result.ok)
+        self.assertTrue(analysis.config_available)
+        self.assertTrue(analysis.manifest_available)
+        self.assertIn("MainWeapon", analysis.manifest_texts.get("newline", ""))
+        self.assertEqual(
+            order_export_blockers(analysis.sort_result, analysis.check_result), []
+        )
+
+        # 可选 MOD 已安装但未启用：同样只记 INFO。
+        result_disabled = sort_mods([main, optional], self.rules, [main.uid])
+        self.assertTrue(result_disabled.ok, result_disabled.messages)
+        self.assertEqual(result_disabled.order, ["MainWeapon"])
+        self.assertEqual(len(result_disabled.skipped_optional_rules), 1)
+        self.assertIn(
+            "OptionalAddon 已安装但未启用", result_disabled.skipped_optional_rules[0]
+        )
+        check_disabled = check_mods([main, optional], self.rules, [main.uid])
+        self.assertEqual(check_disabled.error_count, 0)
+        self.assertEqual(check_disabled.skipped_optional_count, 1)
+        self.assertEqual(
+            len([i for i in check_disabled.issues if i.code == ISSUE_SKIPPED_OPTIONAL_RULE]), 1
+        )
+
+        # 声明方（主 MOD）未启用时，其可选约束也跳过；只保留可选 MOD。
+        result_owner_off = sort_mods([main, optional], self.rules, [optional.uid])
+        self.assertTrue(result_owner_off.ok, result_owner_off.messages)
+        self.assertEqual(result_owner_off.order, ["OptionalAddon"])
+        self.assertTrue(
+            any(
+                "MainWeapon 已安装但未启用" in msg
+                for msg in result_owner_off.skipped_optional_rules
+            )
+        )
+        check_owner_off = check_mods([main, optional], self.rules, [optional.uid])
+        self.assertEqual(check_owner_off.error_count, 0)
+        self.assertTrue(
+            all(
+                issue.severity == SEVERITY_INFO
+                for issue in check_owner_off.issues
+                if issue.code == ISSUE_SKIPPED_OPTIONAL_RULE
+            )
+        )
+
+    def test_optional_order_enforced_when_both_enabled(self) -> None:
+        main = _fake_mod("MainWeapon", "Weapon Main")
+        main.load_mod_after = ["OptionalAddon"]
+        optional = _fake_mod("OptionalAddon", "Over the River Map Addon")
+        mods = [main, optional]
+        enabled = [main.uid, optional.uid]
+
+        # 自然分层为 content(40) 在 maps(50) 之前；条件边强制 maps 可选件先加载。
+        result = sort_mods(mods, self.rules, enabled)
+        self.assertTrue(result.ok, result.messages)
+        self.assertEqual(result.order, ["OptionalAddon", "MainWeapon"])
+        self.assertEqual(result.skipped_optional_rules, [])
+        check = check_mods(mods, self.rules, enabled, order_ids=result.order)
+        self.assertEqual(check.error_count, 0)
+        self.assertEqual(check.info_count, 0)
+        self.assertEqual(check.skipped_optional_count, 0)
+
+        # 双方启用时边生效：手动顺序违反它仍使 sort_result.ok=False 并阻断导出。
+        bad = validate_manual_order(mods, self.rules, enabled, [main.uid, optional.uid])
+        self.assertFalse(bad.ok)
+        self.assertTrue(
+            any(
+                "OptionalAddon 必须先于 MainWeapon" in message
+                for message in bad.messages
+            ),
+            bad.messages,
+        )
+        self.assertTrue(order_export_blockers(bad, check))
+
+        # rules.json 的 optional_after / 大小写不敏感同样生效；缺失时仅 INFO 跳过。
+        rules = self.rules.clone()
+        rules.optional_after = {"mainweapon": ["OPTIONALADDON"]}
+        main_rules = _fake_mod("MainWeapon", "Weapon Main")
+        ordered = sort_mods([main_rules, optional], rules, enabled)
+        self.assertTrue(ordered.ok, ordered.messages)
+        self.assertEqual(ordered.order, ["OptionalAddon", "MainWeapon"])
+        self.assertEqual(ordered.skipped_optional_rules, [])
+        missing = sort_mods([main_rules], rules, [main_rules.uid])
+        self.assertTrue(missing.ok, missing.messages)
+        self.assertEqual(len(missing.skipped_optional_rules), 1)
+        self.assertIn("optional_after", missing.skipped_optional_rules[0])
+        self.assertIn("OPTIONALADDON 未安装", missing.skipped_optional_rules[0])
+        # optional_before 对称：OptionalAddon 必须在 MainWeapon 之前。
+        rules_before = self.rules.clone()
+        rules_before.optional_before = {"OptionalAddon": ["MainWeapon"]}
+        ordered_before = sort_mods([main_rules, optional], rules_before, enabled)
+        self.assertTrue(ordered_before.ok, ordered_before.messages)
+        self.assertEqual(ordered_before.order, ["OptionalAddon", "MainWeapon"])
+
+    def test_hard_require_missing_still_blocks_export(self) -> None:
+        hard = _fake_mod("HardMain", "Weapon Hard Main", require=("MissingHard",))
+        hard.load_mod_after = ["MissingOptional"]
+        result = sort_mods([hard], self.rules, [hard.uid])
+        self.assertFalse(result.ok)
+        joined = "\n".join(result.messages)
+        self.assertIn("MissingHard", joined)
+        self.assertNotIn("MissingOptional", joined)
+        self.assertTrue(
+            any("MissingOptional" in msg for msg in result.skipped_optional_rules)
+        )
+        check = check_mods([hard], self.rules, [hard.uid])
+        self.assertEqual(check.error_count, 1)
+        self.assertTrue(
+            any(issue.code == ISSUE_MISSING_REQUIRE for issue in check.issues)
+        )
+        self.assertTrue(
+            any(issue.code == ISSUE_SKIPPED_OPTIONAL_RULE for issue in check.issues)
+        )
+        analysis = analysis_core([hard], self.rules, [hard.uid])
+        self.assertFalse(analysis.config_available)
+        self.assertFalse(analysis.manifest_available)
+        self.assertEqual(analysis.config_text, "")
+        self.assertEqual(analysis.manifest_texts, {})
+        self.assertTrue(
+            order_export_blockers(analysis.sort_result, analysis.check_result)
+        )
+
+    def test_active_optional_cycle_blocks_but_inactive_optional_cycle_is_skipped(self) -> None:
+        first = _fake_mod("CycleA", "Weapon Cycle A")
+        second = _fake_mod("CycleB", "Weapon Cycle B")
+        first.load_mod_after = ["CycleB"]
+        second.load_mod_after = ["CycleA"]
+        both = [first, second]
+        active = sort_mods(both, self.rules, [first.uid, second.uid])
+        self.assertFalse(active.ok)
+        self.assertTrue(
+            any(set(cycle) == {"CycleA", "CycleB"} for cycle in active.cycles)
+        )
+        inactive = sort_mods(both, self.rules, [first.uid])
+        self.assertTrue(inactive.ok, inactive.messages)
+        self.assertEqual(inactive.order, ["CycleA"])
+        self.assertEqual(inactive.cycles, [])
+        self.assertEqual(len(inactive.skipped_optional_rules), 2)
+        check = check_mods(both, self.rules, [first.uid])
+        self.assertEqual(check.error_count, 0)
+        self.assertFalse(any(issue.code == ISSUE_CYCLE for issue in check.issues))
+        self.assertEqual(check.skipped_optional_count, 2)
+
+
 class IssueDetectionTests(FixtureBase):
     def setUp(self) -> None:
         self.scan = self.scan("issues", "42.13.1")
@@ -567,7 +837,7 @@ class IssueDetectionTests(FixtureBase):
         expected = {
             ISSUE_CYCLE,
             ISSUE_MISSING_REQUIRE,
-            ISSUE_MISSING_ORDER_TARGET,
+            ISSUE_SKIPPED_OPTIONAL_RULE,
             ISSUE_INCOMPATIBLE,
             ISSUE_FILE_OVERWRITE,
             ISSUE_MAP_OVERLAP,
@@ -575,6 +845,15 @@ class IssueDetectionTests(FixtureBase):
         }
         self.assertTrue(expected.issubset(self.issues_by_code), sorted(self.issues_by_code))
         self.assertEqual(len(self.issues_by_code[ISSUE_INCOMPATIBLE]), 1)
+        self.assertEqual(len(self.issues_by_code[ISSUE_SKIPPED_OPTIONAL_RULE]), 1)
+        self.assertEqual(
+            self.issues_by_code[ISSUE_SKIPPED_OPTIONAL_RULE][0].severity,
+            SEVERITY_INFO,
+        )
+        self.assertIn(
+            "StrayOrder",
+            self.issues_by_code[ISSUE_SKIPPED_OPTIONAL_RULE][0].message,
+        )
         self.assertEqual(len(self.issues_by_code[ISSUE_CYCLE]), 1)
         self.assertIn("LoopAlpha", self.issues_by_code[ISSUE_CYCLE][0].mod_ids)
         self.assertIn("LoopBeta", self.issues_by_code[ISSUE_CYCLE][0].mod_ids)
@@ -1057,8 +1336,19 @@ class ExporterAndWorkflowTests(FixtureBase):
         self.assertIn("Mods=CoreFramework;WeaponPack", data["server_config"]["text"])
         self.assertEqual(
             data["rules"]["precedence"],
-            ["require", "loadModAfter", "loadModBefore", "manual_overrides", "layers.priority"],
+            [
+                "require (hard)",
+                "loadModAfter / loadModBefore (conditional: both enabled)",
+                "manual_overrides.force_layer (hard)",
+                "manual_overrides.force_after / force_before (conditional: both enabled)",
+                "optional_after / optional_before / after_if_present (conditional: both enabled)",
+                "layers.priority",
+            ],
         )
+        self.assertEqual(data["rules"]["skipped_optional_rules"], [])
+        self.assertEqual(data["summary"]["skipped_optional_rules"], 0)
+        self.assertIn("require", data["rules"]["constraint_semantics"]["hard"])
+        self.assertIn("loadModAfter", data["rules"]["constraint_semantics"]["optional_order"])
         self.assertIn("media/lua/shared/translate/", data["rules"]["ignore_path_substrings"])
         self.assertEqual([entry["mod_id"] for entry in data["load_order"]][:3], ["CoreFramework", "WeaponPack", "MechanicsTweaks"])
         markdown = render_markdown_report(data)

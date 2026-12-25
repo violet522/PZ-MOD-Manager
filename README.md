@@ -10,13 +10,13 @@ GitHub 仓库：<https://github.com/violet522/PZ-MOD-Manager>
 
 ## 下载发布版（GitHub Releases）
 
-- [最新发布](https://github.com/violet522/PZ-MOD-Manager/releases/latest) · [v1.7.1 发布页](https://github.com/violet522/PZ-MOD-Manager/releases/tag/v1.7.1)
-- **推荐**：[PZModManager-windows-x64.zip](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.7.1/PZModManager-windows-x64.zip)（约 **22.7 MB**，已精简）。下载后**完整解压**，双击 `PZModManager\PZModManager.exe`；必须保留同级 `_internal` 文件夹。
-- [PZModManager.exe](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.7.1/PZModManager.exe)（约 1.9 MB）：仅用于更新已经解压的目录版主程序，**不能单独运行**；替换 EXE 后请保留原有 `_internal`。
-- [SHA256SUMS.txt](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.7.1/SHA256SUMS.txt)：发布资产校验值。PowerShell 可用 `Get-FileHash .\PZModManager-windows-x64.zip -Algorithm SHA256` 本地核对。
+- [最新发布](https://github.com/violet522/PZ-MOD-Manager/releases/latest) · [v1.8.0 发布页](https://github.com/violet522/PZ-MOD-Manager/releases/tag/v1.8.0)
+- **推荐**：[PZModManager-windows-x64.zip](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.8.0/PZModManager-windows-x64.zip)（约 **22.7 MB**，已精简）。下载后**完整解压**，双击 `PZModManager\PZModManager.exe`；必须保留同级 `_internal` 文件夹。
+- [PZModManager.exe](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.8.0/PZModManager.exe)（约 1.9 MB）：仅用于更新已经解压的目录版主程序，**不能单独运行**；替换 EXE 后请保留原有 `_internal`。
+- [SHA256SUMS.txt](https://github.com/violet522/PZ-MOD-Manager/releases/download/v1.8.0/SHA256SUMS.txt)：发布资产校验值。PowerShell 可用 `Get-FileHash .\PZModManager-windows-x64.zip -Algorithm SHA256` 本地核对。
 - 发布资产附在 GitHub Release 中，不提交到 Git 历史；`dist/`、`.venv/`、缓存与临时日志已写入 `.gitignore`，请勿从源码仓库直接寻找可执行文件。
 
-本版本发布说明见 [docs/RELEASE_NOTES_v1.7.1.md](docs/RELEASE_NOTES_v1.7.1.md)；打包/冒烟详细记录见 [docs/SMOKE_TEST_v1.7.1.md](docs/SMOKE_TEST_v1.7.1.md)；历史版本见 [v1.7.0](docs/RELEASE_NOTES_v1.7.0.md)、[v1.6.1](docs/RELEASE_NOTES_v1.6.1.md)、[v1.6.0](docs/RELEASE_NOTES_v1.6.0.md)、[v1.5.0](docs/RELEASE_NOTES_v1.5.0.md)、[v1.4.0](docs/RELEASE_NOTES_v1.4.0.md)、[v1.3.0](docs/RELEASE_NOTES_v1.3.0.md)、[v1.2.0](docs/RELEASE_NOTES_v1.2.0.md)、[v1.1.0](docs/RELEASE_NOTES_v1.1.0.md) 与 [v1.0.0](docs/RELEASE_NOTES_v1.0.0.md)。
+本版本发布说明见 [docs/RELEASE_NOTES_v1.8.0.md](docs/RELEASE_NOTES_v1.8.0.md)；v1.7.1 便携版打包/冒烟记录见 [docs/SMOKE_TEST_v1.7.1.md](docs/SMOKE_TEST_v1.7.1.md)；历史版本见 [v1.7.1](docs/RELEASE_NOTES_v1.7.1.md)、[v1.7.0](docs/RELEASE_NOTES_v1.7.0.md)、[v1.6.1](docs/RELEASE_NOTES_v1.6.1.md)、[v1.6.0](docs/RELEASE_NOTES_v1.6.0.md)、[v1.5.0](docs/RELEASE_NOTES_v1.5.0.md)、[v1.4.0](docs/RELEASE_NOTES_v1.4.0.md)、[v1.3.0](docs/RELEASE_NOTES_v1.3.0.md)、[v1.2.0](docs/RELEASE_NOTES_v1.2.0.md)、[v1.1.0](docs/RELEASE_NOTES_v1.1.0.md) 与 [v1.0.0](docs/RELEASE_NOTES_v1.0.0.md)。
 
 ## 源码运行（快速开始）
 
@@ -80,25 +80,45 @@ python main.py --workshop ".\sample_data\valid\workshop\108600" --local ".\sampl
 
 外部规则与内置规则共用同一套校验；即使外部文件存在但非法，也会直接报告规则错误而不会静默回退到旧规则。`QApplication` 只接收程序名（业务参数由 argparse 处理，不透传），UI 字体会按 Windows / macOS / Linux 候选顺序回退到已安装字体（如 Microsoft YaHei UI → Segoe UI → PingFang SC → Noto Sans CJK SC → DejaVu Sans）。
 
-### 硬约束优先于分层权重
+### 硬前置与条件顺序约束（优先于分层权重）
 
 排序的严格优先级：
 
 ```text
-require  /  loadModAfter  /  loadModBefore
+require（硬前置；缺失/未启用 → ERROR 阻断）
         ↓
-manual_overrides.force_layer / force_after / force_before
+条件顺序约束（仅声明方与目标均启用时生效，加入拓扑边）
+  loadModAfter / loadModBefore
+  manual_overrides.force_after / force_before
+  optional_after / optional_before / after_if_present / optional_constraints
         ↓
-layers[].priority（数值越小越早）
+manual_overrides.force_layer（硬分层覆盖） → layers[].priority（数值越小越早）
         ↓
 同层按显示名、ID 稳定字典序
 ```
 
-- `A require B`：B 必须先于 A；B 不存在或未启用 → 错误，排序无效。
-- `A loadModAfter B`：B 必须先于 A；目标不存在/未启用 → 错误。
-- `A loadModBefore B`：A 必须先于 B；目标不存在/未启用 → 错误。
-- `incompatible`：显式互斥。两个已启用模组被声明互斥时形成 ERROR 诊断，并且在处理/明确忽略前不允许导出 `Mods=`。
-- 环（包括 `require`、加载顺序与 `manual_overrides` 混合形成的环）会被报告；`SortResult.ok = false`，绝不输出可执行配置。
+- `A require B`：**硬前置**。B 必须先于 A；B 不存在或已安装但未启用 → `MISSING_REQUIRE` / `DISABLED_REQUIRE` 的 `ERROR`，`SortResult.ok=false`，排序与导出阻断。
+- `A loadModAfter B` / `A loadModBefore B`：**条件顺序约束（默认行为）**。仅当 A 与 B 都在当前已启用集合中时加入排序边（B 先于 A / A 先于 B）；若任一方未安装或未启用，跳过该约束，不报 ERROR、不阻断排序与导出，仅记录 `INFO` 诊断（`SKIPPED_OPTIONAL_RULE`）并计入 `skipped_optional_rules`。旧规则中只表达 before/after 的字段按此语义处理。
+- `manual_overrides.force_after` / `force_before`：旧字段保留，按同样的**条件顺序约束**处理（双方启用 → 严格生效；目标/声明方缺失或未启用 → 仅 INFO 跳过）。`force_layer` 仍是硬覆盖（目标未启用/层未定义 → ERROR）。
+- `incompatible`：显式互斥；两个已启用模组互斥时形成 ERROR 诊断，并在处理/明确忽略前不允许导出 `Mods=`。
+- 环：包括 `require` 与**已生效**的条件顺序边（双方启用）混合形成的环；`SortResult.ok=false`，绝不输出可执行配置。任一方未启用的条件边不参与建图，因此不会制造假环。
+- 可选/条件顺序约束同时记录在 `SortResult.skipped_optional_rules`、`CheckResult.skipped_optional_rules`（并作为 INFO 冲突诊断显示在“冲突诊断”页），方便排查；状态栏温和显示“已跳过 N 条未安装/未启用可选 MOD 的约束”。
+
+`rules.json` 支持显式可选顺序规则（均为可选，不影响旧文件解析；旧 `force_after`/`force_before` 仍兼容）：
+
+```json
+{
+  "optional_after": { "MainWeapon": ["OptionalPatch"] },
+  "optional_before": { "OptionalAddon": ["MainWeapon"] }
+}
+```
+
+- 值接受对象映射 `{ "声明方": ["目标", ...] }` 或成对数组 `[["声明方", "目标"], ...]`；键与目标不区分大小写。
+- 也支持别名 `after_if_present` / `before_if_present`（顶层或 `manual_overrides` 内）、`optional` 对象（`{"after_if_present": {...}, "before_if_present": {...}}` 或直接 `{声明方: [目标...]}`，后者视为可选 after），以及 `optional_constraints` / `optional_rules`：
+  - `{"mod_id": "MainWeapon", "after": ["OptionalPatch"], "before": ["Other"]}`；
+  - `{"after_if_present": {"MainWeapon": ["OptionalPatch"]}}`；
+  - `{"owner": "OptionalAddon", "target": "MainWeapon", "relation": "before"}`。
+- 这些规则同样只在声明方与目标均启用时加入拓扑边；任一方未安装/未启用仅 INFO 跳过。
 
 `manual_overrides` 的规范写法：
 
@@ -110,9 +130,9 @@ layers[].priority（数值越小越早）
 }
 ```
 
-- `force_layer`：`{ "模组ID": "层ID" }`。只改权重，**不能**让模组越过 `require` 等硬约束。
-- `force_after`：`{ "模组ID": ["必须先加载的模组ID", ...] }`。
-- `force_before`：`{ "模组ID": ["必须后加载的模组ID", ...] }`。
+- `force_layer`：`{ "模组ID": "层ID" }`。只改权重，**不能**让模组越过 `require` 等硬前置。
+- `force_after`：`{ "模组ID": ["必须先加载的模组ID", ...] }`；双方启用时严格；缺失/未启用仅 INFO 跳过。
+- `force_before`：`{ "模组ID": ["必须后加载的模组ID", ...] }`；同上。
 - `force_after` / `force_before` 也接受成对数组 `[["模组A","模组B"], ...]`；键与目标不区分大小写。
 - “规则与硬约束”对话框可以调整层 priority 并编辑三个手动覆盖对象；应用后先改内存并重新分析。点“保存 rules.json…”或导出中心的同名按钮才写盘，未保存的修改不会自动覆盖源文件。
 
@@ -167,8 +187,8 @@ MyMod/
 
 ## 排序、拖动与锁定
 
-- **智能排序**：在硬约束图上运行 Kahn 拓扑排序；无可用约束时用最小堆按键 `(层 priority, 显示名, ID)` 选择。硬约束成环、缺失目标等使 `ok=false`，此时仍给出可展示的预览顺序，但导出已锁定。
-- **拖拽手动排序**：拖动启用行后不重新按权重排，而是调用 `validate_manual_order` 检查当前拖出的顺序是否仍满足全部硬约束。违反时仍保留预览并把错误写入诊断；排序和导出均无效，直到修正或点“智能排序”。
+- **智能排序**：在硬前置（`require`）与**已生效的条件顺序约束**（双方均启用的 before/after）图上运行 Kahn 拓扑排序；无可用约束时用最小堆按键 `(层 priority, 显示名, ID)` 选择。硬前置缺失/未启用、已生效约束成环等使 `ok=false`，此时仍给出可展示的预览顺序，但导出已锁定。未安装/未启用可选 MOD 的条件约束不进入图，仅记录 INFO 与 `skipped_optional_rules`，不阻断。
+- **拖拽手动排序**：拖动启用行后不重新按权重排，而是调用 `validate_manual_order` 检查当前拖出的顺序是否仍满足硬前置与已生效条件顺序约束。违反时仍保留预览并把错误写入诊断；排序和导出均无效，直到修正或点“智能排序”。
 - **锁定标记**：点击某启用行的“未锁”切换成“已锁定”。**当前不会立即重排**，状态栏会明确说明“现在不会立即重排；下次点击‘智能排序’时才固定该位置”；下次“智能排序”时，被锁定行在基础顺序中的**精确下标**保持不变，其余行在剩余位置按硬约束与权重填充。解锁同样不改变当前顺序，只在下次“智能排序”起生效。
 - **锁定失败提示**：如果锁定位置让某个硬约束无法满足，不会悄悄解锁或挪走它，而是指出卡住的锁定模组、未满足的直接前置（含原因与“尚未放置/锁定在第 N 位”状态）、阻塞链涉及的锁定模组，以及建议解锁/前移的目标。例如：`无法固定锁定模组 X 在第 1 位：未满足的前置依赖为 Z（require，尚未放置）。可考虑解锁 X，或先调整上述前置模组的启用/锁定状态…`；`无法继续在第 1 位放置模组：当前可立即加载的锁定模组 Z 尚未到其固定位置。Z 锁定于第 2 位，但 X（require，尚未放置）仍需先等待它。可考虑解锁 Z，或把对应锁定位置前移到第 1 位之前再试。` 若前置链被更靠后的锁定阻塞，还会列出“阻塞链涉及的锁定模组”并给出解锁候选。
 - 停用模组、全部启用/停用、恢复默认（重置启用集合、锁定、忽略与手动顺序）、规则变更或忽略切换都会在后台重新分析。硬约束始终不能被“全部启用”或分层覆盖绕过；启用重复 ID 的两个副本会明确报错并锁定导出。
@@ -203,7 +223,7 @@ MyMod/
 - 报告即使排序无效也能显式导出，供排查；但报告中的 `server_config.available` 为 `false`，Markdown 中显示锁定而不会给出可粘贴的 `Mods=` 配置。
 - 工具不联网、不上传路径/日志/内容；界面显示“本地只读 · 无网络请求”。
 
-**导出就绪条件（统一口径）**：`core.exporter.order_export_blockers()` 是所有“可执行加载顺序”导出（服务端片段、单机纯 ID 清单、`default.txt` 备份副本与参考清单 Diff 入口）的共同阻断口径；`server_export_blockers()` 在它之上仅追加“是否已生成片段”的检查。界面抽屉、后台分析、导出 Worker 与报告构建都调用同一口径：排序硬约束全部通过，并且没有未忽略的 ERROR 级诊断（`CheckResult.error_count`）时才允许导出。`WARNING`（普通文件覆盖、仅发现重复安装目录）和 `INFO` 不会阻止导出。循环依赖、缺前置、停用必需前置、重复 `mod_id` 或任何阻断性未忽略 ERROR 都会让纯 ID 清单、`default.txt` 备份副本与服务端片段一起锁定。
+**导出就绪条件（统一口径）**：`core.exporter.order_export_blockers()` 是所有“可执行加载顺序”导出（服务端片段、单机纯 ID 清单、`default.txt` 备份副本与参考清单 Diff 入口）的共同阻断口径；`server_export_blockers()` 在它之上仅追加“是否已生成片段”的检查。界面抽屉、后台分析、导出 Worker 与报告构建都调用同一口径：`sort_result.ok == True` 并且没有未忽略的 ERROR 级诊断（`CheckResult.error_count`）时才允许导出。`WARNING`（普通文件覆盖、仅发现重复安装目录）和 `INFO`（包括 `SKIPPED_OPTIONAL_RULE` 可选约束跳过）不会阻止导出。循环依赖、缺硬前置、停用必需前置、重复 `mod_id`、已生效条件顺序被违反或任何阻断性未忽略 ERROR 都会让纯 ID 清单、`default.txt` 备份副本与服务端片段一起锁定。
 
 - `CheckResult.error_count` / `warning_count` / `info_count` **只统计未忽略项**；`ignored_count` 统计全部已忽略项，另有 `ignored_error_count`、`ignored_warning_count`、`ignored_info_count`。JSON 中同时给出 `errors`（未忽略）、`blocking_errors`、`ignored`、`ignored_errors` 等字段，避免“把已忽略错误也算进阻断”的口径混淆。
 - 在冲突页明确忽略一个 ERROR 诊断，会使其退出 `error_count`，从而在硬约束仍有效时同步放行抽屉与 Worker；忽略硬约束类错误（循环、缺前置、重复 ID 等）不会改变 `SortResult.ok=false`，因此始终不能导出。
@@ -413,8 +433,9 @@ pz_mod_manager/
 │   ├── __init__.py
 │   ├── models.py          # RulesConfig、ModInfo、FileInfo、ConflictIssue、SortResult、LogIssue 等
 │   ├── scanner.py         # 多盘符 Steam/工坊探测（注册表+VDF+盘符兜底）、扫描、B42 选层、只读版本识别
-│   ├── checker.py         # 依赖、缺失/停用目标、手动覆盖、循环、互斥、覆盖、地图重叠
-│   ├── sorter.py          # 硬约束图、分层评分、Kahn/最小堆、锁定下标、手动顺序验证
+│   ├── checker.py         # 硬前置、互斥、可选约束 INFO 跳过、循环、覆盖、地图重叠
+│   ├── constraints.py     # 约束语义：require 硬前置 vs 条件顺序（after_if_present/optional）解析
+│   ├── sorter.py          # 条件顺序边 + 硬前置图、分层评分、Kahn/最小堆、锁定下标、手动顺序验证
 │   ├── log_parser.py      # 两条日志解析、堆栈分组、反查、摘要
 │   ├── exporter.py        # Mods=/WorkshopItems=、单机纯 ID 清单、default.txt 备份、Markdown/JSON、rules、预设、只读保护、原子写
 │   ├── reference.py       # 参考清单解析（报告/JSON/TXT/INI）与新增/移除/顺序变化 Diff、Markdown 摘要
@@ -470,6 +491,8 @@ pz_mod_manager/
 ├── docs/RELEASE_NOTES_v1.7.1.md  # v1.7.1 发布说明与校验值
 ├── docs/SHA256SUMS-v1.7.1.txt    # v1.7.1 ZIP / EXE 的 SHA-256
 ├── docs/SMOKE_TEST_v1.7.1.md     # 便携版精简、冷启动、多盘符/状态恢复/导出冒烟记录
+├── docs/RELEASE_NOTES_v1.8.0.md  # v1.8.0 发布说明（硬前置 vs 可选顺序约束）与校验值
+├── docs/SHA256SUMS-v1.8.0.txt    # v1.8.0 ZIP / EXE 的 SHA-256
 └── docs/regression_results.json  # 最近一次 4/4 Mock 回归结果
 ```
 
@@ -489,11 +512,20 @@ pz_mod_manager/
 
 # 重新构建 onedir 打包版（在工作目录用 PyInstaller）
 # 构建日志应出现 [trim] removed 119 optional PySide6/Qt files；
-# v1.7.1 精简后产物为 38 文件 / 约 57.48 MiB，ZIP 约 22.74 MiB。
+# v1.8.0 精简后产物为 38 文件 / 约 57.49 MiB，ZIP 约 22.75 MiB。
 .\.venv\Scripts\pyinstaller.exe --noconfirm --clean --distpath dist --workpath build\_pyinstaller build\pz_mod_manager.spec
 ```
 
-测试覆盖 **125 个用例**：v1.6.1 的 119 项之外，批次 2 UI 流畅度与可观测性新增 6 项：`test_tone_dedupe_skips_restyle_but_updates_text`（同 tone 不重复 polish、不同 tone 才重刷）、`test_view_data_versions_skip_unchanged_and_refresh_on_change`（ConflictView/LogView 相同数据跳过、切 Tab 不重建、数据变化/清空递增版本）、`test_uniform_row_heights_and_delegate_paint_caches`（等行高与字体缓存复用）、`test_order_change_debounces_and_reuses_overlap_cache`（两次快速拖动仅一次 manual 分析、150ms 防抖、同启用集复用重叠索引）、`test_workshop_source_persists_across_bootstrap_and_scan`（启动/扫描后状态与 tooltip 保留来源）、`test_overlap_index_cache_reused_across_reorder_and_recomputed_on_enabled_change`（core 级：同启用列表跨顺序复用、结果与无缓存一致、启用集变化重建）。批次 1 的禁用区顺序、手动快照、版本只读等测试继续通过。
+测试覆盖 **131 个用例**：v1.8.0 在 v1.7.1 的 125 项之上新增 6 项：`test_optional_order_missing_or_disabled_party_is_info_not_error`（可选顺序目标缺失/已安装未启用/声明方未启用 → 排序与导出通过、仅 INFO 跳过）、`test_optional_order_enforced_when_both_enabled`（双方启用时严格按条件边排序，含与分层相反和 `optional_after`/`optional_before` 大小写不敏感；手动违反仍阻断）、`test_hard_require_missing_still_blocks_export`（真正硬前置缺失仍 ERROR 并锁定清单/default/片段导出）、`test_active_optional_cycle_blocks_but_inactive_optional_cycle_is_skipped`（启用边成环阻断、未启用边不造假环）、`test_optional_ordering_rules_aliases_and_roundtrip`（`after_if_present` / `optional_constraints` / `optional` 等解析与往返）、`test_missing_optional_order_target_keeps_export_available_and_shows_gentle_hint`（GUI：可选跳过时导出可用、状态栏/智能排序提示数量、tooltip 逐条原因、无弹窗）。v1.6.1 的 119 项之外，批次 2 UI 流畅度与可观测性原有 6 项：`test_tone_dedupe_skips_restyle_but_updates_text`（同 tone 不重复 polish、不同 tone 才重刷）、`test_view_data_versions_skip_unchanged_and_refresh_on_change`（ConflictView/LogView 相同数据跳过、切 Tab 不重建、数据变化/清空递增版本）、`test_uniform_row_heights_and_delegate_paint_caches`（等行高与字体缓存复用）、`test_order_change_debounces_and_reuses_overlap_cache`（两次快速拖动仅一次 manual 分析、150ms 防抖、同启用集复用重叠索引）、`test_workshop_source_persists_across_bootstrap_and_scan`（启动/扫描后状态与 tooltip 保留来源）、`test_overlap_index_cache_reused_across_reorder_and_recomputed_on_enabled_change`（core 级：同启用列表跨顺序复用、结果与无缓存一致、启用集变化重建）。批次 1 的禁用区顺序、手动快照、版本只读等测试继续通过。
+
+## v1.8.0 硬前置与可选顺序约束拆分（2026-12-25）
+
+1. **约束语义拆分**：`require` 仍为硬前置（缺失/未启用 → ERROR 阻断）；`loadModAfter` / `loadModBefore`、`manual_overrides.force_after` / `force_before` 默认改为**条件顺序约束**：仅声明方与目标都在已启用集合时加入拓扑边，任一方未安装/未启用则跳过并记 `SKIPPED_OPTIONAL_RULE` / INFO，不阻断智能排序与导出。双方启用时仍严格要求先后，手违/成环仍阻断。新增 `optional_after` / `optional_before` / `after_if_present` / `before_if_present` / `optional_constraints` / `optional`（`rules.json`，全部可选、大小写不敏感；内置 `rules.json` 字节不变）。
+2. **排序器与检查器**：新增 `core/constraints.py::resolve_conditional_order_constraints()` 统一在建图/校验前过滤条件约束；`sorter._prepare` 只把有效边加入图、跳过项不进入 `problems`；`check_mods` 改为 INFO 诊断；`force_layer`、硬 `require`、互斥、启用边环与既有阻断口径不变。
+3. **可观测性**：`SortResult` / `CheckResult` / `AnalysisResult` 均提供 `skipped_optional_rules`（及 count），JSON/Markdown 报告记录 `constraint_semantics`、precedence 与跳过详情；状态栏与“智能排序完成”提示追加“已跳过 N 条未安装/未启用可选 MOD 的约束”，悬停可看逐条原因，不弹窗；冲突诊断页以 INFO 展示。
+4. **验证与交付**：`pytest -q` → **131 passed**；`pyflakes main.py core ui tests` → exit 0；Mock 回归 4/4；新增 6 项测试覆盖可选缺失、双方启用严格排序、硬前置缺失阻断导出、可选环与解析 alias。重新构建 v1.8.0：便携目录 38 文件 / 60,278,070 B（57.49 MiB），EXE 1,993,108 B；ZIP 38 条目 / 23,856,229 B（22.75 MiB），CRC 通过。详见 [docs/RELEASE_NOTES_v1.8.0.md](docs/RELEASE_NOTES_v1.8.0.md)。
+
+   v1.8.0 校验值：ZIP `f0775b15968cca75ce12337618183564e846079cfef3e2084a1e01b2a2544c0b`；EXE `a95eb75872668c26c15b877ee7bb9de7a2ac94a7db9c7ccf422b2d6b2dc78169`（同 [docs/SHA256SUMS-v1.8.0.txt](docs/SHA256SUMS-v1.8.0.txt)）。
 
 ## v1.7.1 便携版 onedir 精简与冒烟（2026-12-24）
 
@@ -561,6 +593,7 @@ pz_mod_manager/
 - **v1.6.1 构建与验收**：PyInstaller onedir 重建成功；目录版/ZIP 共 **162 个文件**，EXE 1,976,916 B；ZIP 162 个条目、44,481,075 B（约 42.4 MB），CRC 校验通过；无 `last_state.json`、`debug.log`、`__pycache__`、测试/示例/截图/文档/spec/`.venv`；内置 `rules.json` 与源码一致。**CUA 桌面服务仍超时（既有系统“打开文件 - 安全警告”对话框未触碰），未完成 v1.6.1 原生 GUI 交互冒烟**；行为由 119 项自动化测试覆盖，不宣称原生运行实测通过。
 - **v1.7.0 构建与验收**：PyInstaller onedir 重建成功；目录版/ZIP 共 **162 个文件**，EXE 1,984,397 B；ZIP 162 个条目、44,488,377 B（约 42.4 MB），CRC 校验通过；无 `last_state.json`、`debug.log`、`__pycache__`、测试/示例/截图/文档/spec/`.venv`；内置 `rules.json` 与源码一致。**CUA 桌面服务仍不可用，未完成 v1.7.0 原生 GUI 交互冒烟**（未绕过系统安全提示）；拖拽防抖、缓存、数据版本与来源保留由 125 项自动化测试（含 Qt offscreen 真实按钮/事件流程）覆盖，不宣称原生运行实测通过。
 - **v1.7.1 构建与冒烟**：全新精简 onedir 构建成功（`[trim] removed 119 optional PySide6/Qt files`）；便携目录 **38 文件 / 57.48 MiB**（60,269,358 B），EXE 1,984,396 B；ZIP 38 条目 / 23,847,365 B（22.74 MiB），CRC 通过；无 `last_state.json`、`debug.log`、`__pycache__`、测试/示例/截图/文档/spec/`.venv`。冒烟逐项 PASS：冷启动/UIA 渲染、多盘符自动探测（C 空残留跳过→D `drive_fallback`）、同级 `last_state.json` 保存/关闭/重开自动恢复、`另存为` 纯 ID 清单与 `default.txt` 备份且无源目录写入。CUA 启动安全提示未操作（以 CreateProcess 启动后附着）；`getScreenshot` 报 `WINDOW_CHANGED`，未留存视觉截图；详见 `docs/SMOKE_TEST_v1.7.1.md`、`smoke_exports\` 证据与发布说明。
+- **v1.8.0 构建与验收**：精简 onedir 重新构建成功（`[trim] removed 119 optional PySide6/Qt files`）；便携目录 **38 文件 / 57.49 MiB**（60,278,070 B），EXE 1,993,108 B；ZIP 38 条目 / 23,856,229 B（22.75 MiB），CRC 通过；无 `last_state.json`、`debug.log`、`__pycache__`、测试/示例/截图/文档/spec/`.venv`；内置 `rules.json` 与源码逐字节一致，源码 `rules.json` 保持用户原文件 SHA-256 不变。`pytest -q` → **131 passed**，`pyflakes main.py core ui tests` → exit 0，Mock 回归 4/4；新增 GUI offscreen 用例覆盖可选约束缺失时导出可用、状态栏/智能排序提示与 tooltip。本批次未重复进行原生 EXE 手动冒烟（自动化 offscreen Qt 测试已覆盖界面状态与导出按钮）；上一版原生冒烟限制见 `docs/SMOKE_TEST_v1.7.1.md`。
 - `debug.log` 是当前系统输入法（搜狗 IME）在窗口获得焦点时写入启动目录的第三方诊断日志，不是本程序生成，也不参与运行；若你本机再次启动后它出现在 `dist\PZModManager\`，重新压缩前删除即可，不要把它当作发布文件。
 - `build/pz_mod_manager.spec` 只定义 onedir 构建；不再分发会触发临时目录解压问题的 onefile exe。修改代码后按上面的 PyInstaller 命令重建，再整体分发 `dist/PZModManager/` 文件夹或重新压缩。
 
@@ -586,7 +619,7 @@ pz_mod_manager/
 | 高风险文件覆盖 + `translate/` 不误报 | PASS | `issues` 的 `media/lua/server/items/distributions.lua` 报 ERROR（ConflictCoreA / NeedsMissing / ConflictCoreB）；`valid` 的 3 个模组共享原始翻译路径，但待检清单 0、翻译类 FILE_OVERWRITE 0 |
 | 锁定后智能排序 | PASS | 手动把 ChineseAlt 移到 MapExpansion 前；锁定 ChineseAlt 后智能排序保持其在第 4 位（`locked_ids=['ChineseAlt']`）；解锁后恢复 MapExpansion → ChineseAlt |
 
-v1.0.0 验收记录：`pytest -q` → **63 passed**；`tests/run_regression_checks.py` → **4/4 PASS**。当前 v1.7.1 全量测试结果见上方“测试与构建”和发布说明（125 passed，功能代码自 v1.7.0 未变）。
+v1.0.0 验收记录：`pytest -q` → **63 passed**；`tests/run_regression_checks.py` → **4/4 PASS**。当前 v1.8.0 全量测试结果见上方“测试与构建”和发布说明（131 passed；硬前置与可选顺序约束拆分，新增 6 项测试）。
 
 ## 已知边界
 
@@ -599,7 +632,7 @@ v1.0.0 验收记录：`pytest -q` → **63 passed**；`tests/run_regression_chec
 
 ---
 
-PZ Mod Manager 1.7.1 · PySide6 · 全程本地离线
+PZ Mod Manager 1.8.0 · PySide6 · 全程本地离线
 
 
 

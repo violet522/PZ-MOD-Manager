@@ -45,6 +45,14 @@ QThreadPool (max 4)
 13. **状态栏/Tab 刷新策略**：`_set_status` 总是更新文字/tooltip，但只在 `tone` 变化时设置属性并 `unpolish`/`polish` 状态点。`ConflictView`/`LogView` 用内容签名维护 `data_version`：`set_result` 对相同数据直接返回（不重建 ConflictCard / Log tree / 分类下拉），数据变化才递增版本并重建；`MainWindow._on_tab_changed` 切到冲突/日志 Tab 时按当前 `_analysis.check_result` / `_log_result` 调用 `set_result`，由版本签名跳过未变化的数据。
 14. **探测来源可观测性**：`MainWindow` 记录 `_workshop_source` / `_workshop_detail` / `_detected_workshop_path`；启动初始化、自动探测及扫描完成后的状态栏均包含“工坊来源：…”，tooltip 保留完整来源详情（注册表根/VDF 路径/盘符候选）。工坊路径被手动修改后标记为“手动指定”。
 
+## 约束语义（硬前置 vs 条件顺序）
+
+- `core/constraints.py` 的 `resolve_conditional_order_constraints()` 统一解析所有顺序类规则，返回 `edges`（可加入拓扑图的边）与 `skipped`（仅 INFO 的跳过项）。
+- **硬约束**：`require`（缺失/已安装但未启用 → ERROR）、`incompatible`（双方启用）、`manual_overrides.force_layer`（目标未启用/层未定义）、启用边形成的环/自环、重复 ID 等。`SortResult.ok` 与 `CheckResult.error_count` 保持现有导出阻断口径。
+- **条件/可选顺序约束**：`loadModAfter` / `loadModBefore`（mod.info 旧字段）、`manual_overrides.force_after` / `force_before`（rules.json 旧字段）、`optional_after` / `optional_before` / `after_if_present` / `before_if_present` / `optional_constraints` / `optional`（rules.json 新字段）。仅当声明方与目标都在当前启用集合（casefold 匹配）时，才把边加入 `sorter._prepare` 的拓扑图；任一方未安装或未启用则跳过，不进入 `ctx.problems`，只写入 `SortResult.skipped_optional_rules`，并由 `check_mods` 生成 `SKIPPED_OPTIONAL_RULE` / INFO 诊断（`CheckResult.skipped_optional_rules`）。
+- 已激活的条件顺序边仍参与 Kahn 拓扑与 `validate_manual_order`（双方启用时严格按规则先后，违反 → `SortResult.ok=false` → 导出锁定；双方均启用形成环 → 阻断）；任一方未启用的边不建图，不会产生假环或误阻断。
+- `build_report_data()` 的 `rules.precedence` / `constraint_semantics`、`rules.skipped_optional_rules` 与 `summary.skipped_optional_rules` 记录语义与跳过数量；Markdown 报告列出跳过项。UI 状态栏/悬停提示显示“已跳过 N 条未安装/未启用可选 MOD 的约束”，不弹窗；详细逐条原因以 INFO 显示在冲突诊断页。
+
 ## 只读边界
 
 `ensure_safe_destination` 拒绝：
@@ -61,13 +69,13 @@ QThreadPool (max 4)
 
 ## 测试策略
 
-- `tests/test_core.py`：规则、扫描、排序、锁定、检查、B42、日志、报告和导出约束，使用 `tempfile` 生成隔离数据；`test_overlap_index_cache_reused_across_reorder_and_recomputed_on_enabled_change` 验证按启用列表缓存文件/地图分组、调序仅重算胜者、缓存结果与无缓存完全一致、启用集变化重建索引。
+- `tests/test_core.py`：规则、扫描、排序、锁定、检查、B42、日志、报告和导出约束，使用 `tempfile` 生成隔离数据；`OptionalConstraintSemanticsTests` 覆盖：可选顺序目标未安装/未启用/声明方未启用时排序通过且仅 INFO；双方启用时严格排序（含与分层相反）且手动违反仍阻断；rules.json `optional_after` / `optional_before` 大小写不敏感；硬 `require` 缺失仍 ERROR 并阻断清单/default/片段导出；双方启用的可选环阻断、任一方未启用的可选环跳过；`test_optional_ordering_rules_aliases_and_roundtrip` 覆盖 after_if_present/optional_constraints/optional 等解析与往返；`test_overlap_index_cache_reused_across_reorder_and_recomputed_on_enabled_change` 验证按启用列表缓存文件/地图分组、调序仅重算胜者、缓存结果与无缓存完全一致、启用集变化重建索引。
 - `tests/test_manifest_diff.py`：单机清单三格式顺序严格等于 `SortResult.order`、Worker 文件写出与路径保护、循环/缺前置/阻断 ERROR 的锁定、忽略 ERROR 后放行、JSON 报告/TXT/INI/JSON 列表解析、新增/移除/相对顺序变化、Diff 只读与 Markdown 摘要；`DefaultBackupExportTests` 验证 `default.txt` 标准结构/顺序/maps 来源与去重、Worker 导出/阻断、忽略 ERROR 放行与 `Zomboid/mods/default.txt` 目标保护。
 - `tests/test_order_snapshot.py`：`pz-mod-state/1` schema/字段校验/JSON 往返、legacy `pz-mod-order/1` 兼容、增量合并（新 MOD 默认未启用且保持旧顺序、已移除跳过、显式禁用恢复、新 MOD 进入 disabled）、大小写不敏感映射、重复 ID 按出现次数映射、锁定/忽略恢复、目标版本差异警告、`default_state_path()`、`state_autosave`/`state_autoload` 任务、Worker 保存/载入与只读路径保护。
 - `tests/test_version_detection.py`：console/coop 头部（含 `Logs/coop-console.txt`）、显式日志优先级、用户 `version.txt`、安装目录 `version.txt`/JSON 标记、appmanifest 的 `installdir` 辅助与 `buildid` 忽略、副盘 VDF 库的 appmanifest 显式 version 字段、无关/非法版本跳过、畸形文件不抛错、只读不改参考/日志文件、目录探测附带版本字段。
 - `tests/test_steam_detection.py`（15 项）：新旧 `libraryfolders.vdf`（含 `D:\SteamLibrary` 双反斜杠）解析、C 盘 Steam 根 + 副盘库、apps 缺 108600 仍检查、VDF 缺失/损坏时盘符兜底、空 C 残留 vs 非空 D 目录、旧版数字键、注册表/默认/home 优先级与异常容忍、`not-found`、`autodetect_game_directories()` 来源字段、模拟 `winreg` 键读取；v1.6.0 新增全部 7 类盘符模板（含可选盘符根）、多非空库/盘符候选按子目录数量择优与 `matches` 全命中记录、库/盘符候选去重、`PermissionError`/`OSError` 候选静默跳过、`GetLogicalDrives()` 枚举与回退、未挂载/无权限盘符跳过；假盘符根用注入，不写真实盘符。
-- `tests/test_gui.py`：使用 `QT_QPA_PLATFORM=offscreen`；验证线程身份、模型勾选/锁定/MIME 拖放、禁用区相对顺序与新禁用追加底部、主窗口完整扫描流程、硬约束停用后的回滚、拖拽后的手动验证与锁定排序、真实卡片按钮忽略链路、日志复制/定位、显式导出落盘、规则对话框校验；`ManifestAndDiffUiTests` 验证单机清单预览/复制/保存与锁定恢复、真实按钮触发、`default.txt` 仅一次另存为与游戏路径拒绝、INI 后台对比、Diff 弹窗 Markdown 复制、参考文件只读与无效排序拦截；`OrderSnapshotAndVersionUiTests` 验证“保存状态→重新扫描→载入状态”手动流程（启用/禁用、启用与禁用区顺序、锁定、忽略恢复；缺失 MOD 跳过提示）、CLI `--version` 优先、启动自动版本读取、自动探测更新版本与失败静默提示、探测来源跨启动/扫描保留，以及自动持久化端到端流程（初次扫描基线 → 停用/拖拽/锁定/忽略自动保存 → 新增名称靠前但默认未启用的 MOD 重新扫描自动合并并追加禁用区底部 → 删除已禁用 MOD 跳过提示 → 正常退出后新窗口扫描自动恢复禁用区顺序）。`UiPerformanceAndObservabilityTests` 验证 tone 去重、ConflictView/LogView 数据版本与切 Tab 跳过、等行高/字体缓存、两次快速拖动防抖为一次分析且复用重叠索引缓存。
+- `tests/test_gui.py`：使用 `QT_QPA_PLATFORM=offscreen`；验证线程身份、模型勾选/锁定/MIME 拖放、禁用区相对顺序与新禁用追加底部、主窗口完整扫描流程、硬约束停用后的回滚、拖拽后的手动验证与锁定排序、真实卡片按钮忽略链路、日志复制/定位、显式导出落盘、规则对话框校验；`ManifestAndDiffUiTests` 验证单机清单预览/复制/保存与锁定恢复、真实按钮触发、`default.txt` 仅一次另存为与游戏路径拒绝、INI 后台对比、Diff 弹窗 Markdown 复制、参考文件只读与无效排序拦截；`OrderSnapshotAndVersionUiTests` 验证“保存状态→重新扫描→载入状态”手动流程（启用/禁用、启用与禁用区顺序、锁定、忽略恢复；缺失 MOD 跳过提示）、CLI `--version` 优先、启动自动版本读取、自动探测更新版本与失败静默提示、探测来源跨启动/扫描保留，以及自动持久化端到端流程（初次扫描基线 → 停用/拖拽/锁定/忽略自动保存 → 新增名称靠前但默认未启用的 MOD 重新扫描自动合并并追加禁用区底部 → 删除已禁用 MOD 跳过提示 → 正常退出后新窗口扫描自动恢复禁用区顺序）。`test_missing_optional_order_target_keeps_export_available_and_shows_gentle_hint` 验证缺失可选顺序目标时导出仍可用、状态栏/智能排序完成提示显示跳过数量且无错误弹窗；`test_hard_dependency_toggle...` 验证真正硬前置被停用时仍 ERROR 并锁定导出，可选跳过仅为 INFO。`UiPerformanceAndObservabilityTests` 验证 tone 去重、ConflictView/LogView 数据版本与切 Tab 跳过、等行高/字体缓存、两次快速拖动防抖为一次分析且复用重叠索引缓存。
 - `tests/test_main_entry.py`：冻结规则同级优先/回退、Qt 参数清理、字体候选选择。
 - `tests/run_regression_checks.py` + `tests/test_regression_checks.py`：四项重点 Mock 回归；结果写入 `docs/regression_results.json`。
-- 当前全量 **125 项**用例（v1.0.0 原有 63 项 + v1.1.0 新增 13 项 + v1.2.0 新增 6 项 + v1.3.0 新增 15 项 + v1.4.0 扩展 4 项 + v1.5.0 新增 9 项 + v1.6.0 新增 6 项 + v1.6.1 新增 3 项 + v1.7.0 新增 6 项）；`tests/test_core.py` / `tests/test_gui.py` 还包含锁定失败提示、忽略统计与统一导出阻断、重复 `mod_id` 排名不确定、真实鼠标勾选单触发与锁定提示文案回归。
+- 当前全量 **131 项**用例（v1.0.0 原有 63 项 + v1.1.0 新增 13 项 + v1.2.0 新增 6 项 + v1.3.0 新增 15 项 + v1.4.0 扩展 4 项 + v1.5.0 新增 9 项 + v1.6.0 新增 6 项 + v1.6.1 新增 3 项 + v1.7.0 新增 6 项 + v1.8.0 新增 6 项）；`tests/test_core.py` / `tests/test_gui.py` 还包含锁定失败提示、忽略统计与统一导出阻断、重复 `mod_id` 排名不确定、真实鼠标勾选单触发与锁定提示文案回归。
 - 原生 Windows 截图为人工抓图（非自动化测试依赖）；离屏平台只用于行为测试，不用于视觉验收。
